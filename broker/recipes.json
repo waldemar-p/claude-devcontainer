@@ -1,0 +1,92 @@
+{
+  "_comment": "Recipes map .env variables to broker routing. SMTP is detected as a group (a *_PASSWORD with a matching *_HOST). HTTP recipes match a single secret variable by name and/or value pattern and declare which host(s) the secret may be injected toward and how. 'import' uses these to auto-classify; anything unmatched is reported for manual routing. ${VALUE} in a header template is replaced with the real secret value at inject time (inside the broker, never in the container).",
+  "smtp": {
+    "passwordVars": ["MAIL_PASSWORD", "MAIL_PASS", "SMTP_PASSWORD", "SMTP_PASS", "MAILER_PASSWORD"],
+    "usernameVars": ["MAIL_USERNAME", "MAIL_USER", "SMTP_USERNAME", "SMTP_USER", "MAILER_USER"],
+    "hostVars": ["MAIL_HOST", "SMTP_HOST", "MAILER_HOST"],
+    "portVars": ["MAIL_PORT", "SMTP_PORT", "MAILER_PORT"],
+    "defaultPort": 2525
+  },
+  "http": [
+    {
+      "id": "stripe",
+      "varName": "^STRIPE_(SECRET|API)_KEY$",
+      "valuePattern": "^[rs]k_(test|live)_",
+      "hosts": ["api.stripe.com"],
+      "header": "Authorization",
+      "template": "Bearer ${VALUE}"
+    },
+    {
+      "id": "sendgrid",
+      "varName": "^SENDGRID_API_KEY$",
+      "valuePattern": "^SG\\.",
+      "hosts": ["api.sendgrid.com"],
+      "header": "Authorization",
+      "template": "Bearer ${VALUE}"
+    },
+    {
+      "id": "mailgun",
+      "varName": "^MAILGUN_API_KEY$",
+      "valuePattern": null,
+      "hosts": ["api.mailgun.net", "api.eu.mailgun.net"],
+      "header": "Authorization",
+      "template": "Basic ${BASIC:api:VALUE}"
+    },
+    {
+      "id": "postmark",
+      "varName": "^POSTMARK_(SERVER_)?TOKEN$",
+      "valuePattern": null,
+      "hosts": ["api.postmarkapp.com"],
+      "header": "X-Postmark-Server-Token",
+      "template": "${VALUE}"
+    },
+    {
+      "id": "resend",
+      "varName": "^RESEND_API_KEY$",
+      "valuePattern": "^re_",
+      "hosts": ["api.resend.com"],
+      "header": "Authorization",
+      "template": "Bearer ${VALUE}"
+    },
+    {
+      "id": "mailtrap-api",
+      "varName": "^MAILTRAP_API_TOKEN$",
+      "valuePattern": null,
+      "hosts": ["send.api.mailtrap.io", "sandbox.api.mailtrap.io"],
+      "header": "Authorization",
+      "template": "Bearer ${VALUE}"
+    },
+    {
+      "id": "openai",
+      "varName": "^OPENAI_API_KEY$",
+      "valuePattern": "^sk-",
+      "hosts": ["api.openai.com"],
+      "header": "Authorization",
+      "template": "Bearer ${VALUE}"
+    },
+    {
+      "id": "anthropic",
+      "varName": "^ANTHROPIC_API_KEY$",
+      "valuePattern": "^sk-ant-",
+      "hosts": ["api.anthropic.com"],
+      "header": "x-api-key",
+      "template": "${VALUE}"
+    },
+    {
+      "id": "github",
+      "varName": "^(GITHUB_TOKEN|GH_TOKEN)$",
+      "valuePattern": "^(ghp_|github_pat_|gho_|ghs_)",
+      "hosts": ["api.github.com"],
+      "header": "Authorization",
+      "template": "Bearer ${VALUE}"
+    },
+    {
+      "id": "twilio",
+      "varName": "^TWILIO_AUTH_TOKEN$",
+      "valuePattern": null,
+      "hosts": ["api.twilio.com"],
+      "header": "Authorization",
+      "template": "Basic ${BASIC:VALUE:}"
+    }
+  ]
+}

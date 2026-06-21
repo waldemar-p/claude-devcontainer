@@ -1,0 +1,546 @@
+#!/usr/bin/env bash
+# test.sh — host-side test suite for claude-devcontainer.
+# Needs only bash, git and node — no Docker, Sysbox, sudo or network.
+# Tests the real shipped code: setup.sh runs in --files-only mode, and the
+# generated scripts (git-guard.sh, start-docker.sh) are exercised directly.
+#
+# Usage: ./test.sh
+set -uo pipefail
+cd "$(dirname "$0")" || exit 1
+
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS + 1)); printf '  \e[0;32mok\e[0m   %s\n' "$*"; }
+fail() { FAIL=$((FAIL + 1)); printf '  \e[0;31mFAIL\e[0m %s\n' "$*"; }
+# check <description> <command...> — passes if the command exits 0
+check()  { local desc="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$desc"; else fail "$desc"; fi; }
+# checkf <description> <command...> — passes if the command exits non-zero
+checkf() { local desc="$1"; shift; if "$@" >/dev/null 2>&1; then fail "$desc"; else ok "$desc"; fi; }
+section() { printf '\n\e[0;34m── %s\e[0m\n' "$*"; }
+
+command -v git  >/dev/null || { echo "git is required to run the tests";  exit 1; }
+command -v node >/dev/null || { echo "node is required to run the tests"; exit 1; }
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+# Keep any host-store writes inside the sandbox (real runs use ~/.config).
+export XDG_CONFIG_HOME="$TMP/xdg"
+
+# ── 1. Syntax and lint ────────────────────────────────────────────────────────
+section "Syntax & lint"
+
+for f in setup.sh run.sh aliases.sh test.sh; do
+  check "bash -n $f" bash -n "$f"
+done
+if command -v shellcheck >/dev/null 2>&1; then
+  check "shellcheck setup.sh run.sh aliases.sh" shellcheck setup.sh run.sh aliases.sh
+else
+  echo "  skip shellcheck (not installed)"
+fi
+
+# ── 2. setup.sh --files-only generates a valid project config ────────────────
+section "setup.sh file generation"
+
+PROJ="$TMP/myproj"
+mkdir -p "$PROJ"
+git -C "$PROJ" init -q
+git -C "$PROJ" config user.name 'Test "Quote" User'
+git -C "$PROJ" config user.email 'test@example.com'
+printf 'node_modules/\ndist' > "$PROJ/.gitignore"   # deliberately no trailing newline
+
+check "setup.sh --files-only runs" \
+  ./setup.sh --files-only --node-version 22 --port 4000 --project-dir "$PROJ"
+
+DC="$PROJ/.devcontainer"
+for f in devcontainer.json Dockerfile start-docker.sh git-guard.sh; do
+  check "generated: $f" test -f "$DC/$f"
+done
+check "start-docker.sh is executable" test -x "$DC/start-docker.sh"
+check "git-guard.sh is executable"    test -x "$DC/git-guard.sh"
+
+check "devcontainer.json is valid JSON with expected content" node -e '
+  const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  const assert = (cond, msg) => { if (!cond) { console.error(msg); process.exit(1); } };
+  assert(c.runArgs.includes("--runtime=sysbox-runc"), "sysbox runtime missing");
+  assert(c.mounts.some(m => m.includes("/root/.claude-host") && m.includes("readonly=true")),
+    "host .claude-host mount not read-only");
+  assert(c.mounts.some(m => /target=\/root\/\.claude,/.test(m) && !m.includes("readonly")),
+    "writable /root/.claude store mount missing");
+  assert(c.forwardPorts.includes(4000), "port not forwarded");
+  assert(c.containerEnv.GIT_AUTHOR_NAME === process.argv[2], "git author name (JSON escaping)");
+  assert(c.containerEnv.GIT_COMMITTER_EMAIL === "test@example.com", "git committer email");
+  assert(c.remoteUser === "root", "remoteUser");
+' "$DC/devcontainer.json" 'Test "Quote" User'
+
+check "Dockerfile sets IS_SANDBOX and installs guard" \
+  bash -c 'grep -q "ENV IS_SANDBOX=1" "$1" && grep -q "COPY git-guard.sh /usr/local/bin/git" "$1"' _ "$DC/Dockerfile"
+check "devcontainer.json mounts broker CA dir" \
+  grep -q 'target=/usr/local/share/cdev-ca' "$DC/devcontainer.json"
+check "start-docker.sh trusts broker CA when present" \
+  grep -q 'cdev-ca/mitmproxy-ca-cert.pem' "$DC/start-docker.sh"
+
+# ── 3. .gitignore amendment ───────────────────────────────────────────────────
+section ".gitignore amendment"
+
+check "appends .devcontainer/" grep -qx '.devcontainer/' "$PROJ/.gitignore"
+check "appends .env"           grep -qx '.env'           "$PROJ/.gitignore"
+check "keeps existing entries" grep -qx 'node_modules/'  "$PROJ/.gitignore"
+check "repairs missing trailing newline (no merged lines)" grep -qx 'dist' "$PROJ/.gitignore"
+
+LINES_BEFORE=$(wc -l < "$PROJ/.gitignore")
+./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+LINES_AFTER=$(wc -l < "$PROJ/.gitignore")
+check "idempotent on re-run" test "$LINES_BEFORE" -eq "$LINES_AFTER"
+
+PROJ2="$TMP/no-gitignore"
+mkdir -p "$PROJ2"
+./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ2" >/dev/null 2>&1
+check "does not create a .gitignore" test ! -e "$PROJ2/.gitignore"
+
+# ── 4. Input validation ───────────────────────────────────────────────────────
+section "Input validation"
+
+mkdir -p "$TMP/bad name"
+checkf "rejects project name with spaces" \
+  ./setup.sh --files-only --force --project-dir "$TMP/bad name"
+checkf "rejects invalid port" \
+  ./setup.sh --files-only --force --port 99999 --project-dir "$PROJ"
+checkf "rejects invalid node version" \
+  ./setup.sh --files-only --force --node-version abc --project-dir "$PROJ"
+
+# ── 5. git-guard: push blocked (incl. --no-verify), everything else passes ───
+section "git-guard"
+
+GUARD="$TMP/git-guard"
+# Point REAL_GIT at echo so pass-through is observable without running git
+sed 's|^REAL_GIT=/usr/bin/git$|REAL_GIT=/usr/bin/echo|' "$DC/git-guard.sh" > "$GUARD"
+chmod +x "$GUARD"
+check "test copy patched" grep -q 'REAL_GIT=/usr/bin/echo' "$GUARD"
+
+checkf "blocks: git push"                    "$GUARD" push
+checkf "blocks: git push --no-verify"        "$GUARD" push --no-verify
+checkf "blocks: git push --force origin main" "$GUARD" push --force origin main
+checkf "blocks: git -C /x push"              "$GUARD" -C /x push
+checkf "blocks: git -c a=b push"             "$GUARD" -c a=b push
+checkf "blocks: git --no-pager push"         "$GUARD" --no-pager push
+check  "allows: git status"                  "$GUARD" status
+check  "allows: git pull"                    "$GUARD" pull
+check  "allows: git commit -m push"          "$GUARD" commit -m push
+check  "allows: git log --grep push"         "$GUARD" log --grep push
+check  "allows: git stash push"              "$GUARD" stash push
+
+# ── 6. .env parser (extracted verbatim from run.sh) ──────────────────────────
+section ".env parser"
+
+PARSER=$(sed -n '/^ENV_EXPORTS=""$/,/^fi$/p' run.sh)
+check "parser block extracted from run.sh" test -n "$PARSER"
+
+PROJECT_DIR="$TMP/envtest"
+mkdir -p "$PROJECT_DIR"
+cat > "$PROJECT_DIR/.env" <<'ENV'
+# a comment
+PLAIN=hello
+SPACES="hello world"
+SINGLE='sq value'
+export EXPORTED=yes
+DOLLAR=pa$$word
+BACKSLASH=a\b
+EMPTY=
+
+   # indented comment
+not a valid line
+9BAD=starts-with-digit
+ENV
+
+eval "$PARSER"
+check "parses exactly the 7 valid variables" test "${ENV_COUNT:-0}" -eq 7
+
+printf '%s' "$ENV_EXPORTS" > "$TMP/staged"
+# Round-trip: source the staged exports in a clean environment, as the
+# in-container session wrapper does, and verify values survive byte-for-byte.
+OUT=$(env -i bash -c 'set -a; . "$1"; set +a;
+  printf "%s|%s|%s|%s|%s" "$SPACES" "$DOLLAR" "$BACKSLASH" "${EMPTY-unset}" "$EXPORTED"' _ "$TMP/staged")
+check "round-trip preserves spaces, \$, backslash, empty" \
+  test "$OUT" = 'hello world|pa$$word|a\b||yes'
+checkf "malformed lines are not exported" grep -q 'not a valid line' "$TMP/staged"
+checkf "invalid names are not exported"   grep -q '9BAD' "$TMP/staged"
+
+# ── 7. start-docker.sh config sync (paths rebased, dockerd part cut off) ─────
+section "start-docker.sh config sync"
+
+HOSTC="$TMP/host-claude"; INNER="$TMP/inner-claude"
+mkdir -p "$HOSTC" "$INNER/projects/keep"
+echo '{"token":"HOST"}'     > "$HOSTC/.credentials.json"
+echo '{"oauthAccount":"h"}' > "$HOSTC/.claude.json"
+echo 'host memo'            > "$HOSTC/CLAUDE.md"
+cat > "$HOSTC/settings.json" <<'JSON'
+{"model":"opus","sandbox":{"enabled":true},"permissions":{"defaultMode":"plan","allow":["Bash(ls:*)"]}}
+JSON
+# The container's OWN persistent login + memory — must survive the sync untouched
+# (host auth is never copied in).
+echo '{"token":"CONTAINER"}' > "$INNER/.credentials.json"
+echo '{"oauthAccount":"c"}'  > "$INNER/.claude.json"
+echo 'memory'                > "$INNER/projects/keep/file"
+
+SD="$TMP/start-docker-test.sh"
+# Stop before the git-hardening block — it would mount over this repo's real .git
+sed -e "s|/root/.claude-host|$HOSTC|g" \
+    -e "s|/root/.claude|$INNER|g" \
+    -e '/Protect the host-shared .git directory/i exit 0' \
+    "$DC/start-docker.sh" > "$SD"
+
+check "sync script runs" bash "$SD"
+check  "subdirectories (memory/history) survive" test -f "$INNER/projects/keep/file"
+check  "container's own login preserved" grep -q CONTAINER "$INNER/.credentials.json"
+checkf "host credentials are not copied into the store" grep -q HOST "$INNER/.credentials.json"
+check  "extra non-auth flat files copied (CLAUDE.md)" test -f "$INNER/CLAUDE.md"
+
+check "settings merged: sandbox stripped, bypass forced, prefs kept" node -e '
+  const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  const assert = (cond, msg) => { if (!cond) { console.error(msg); process.exit(1); } };
+  assert(s.sandbox === undefined, "sandbox not stripped");
+  assert(s.permissions.defaultMode === "bypassPermissions", "bypassPermissions not forced");
+  assert(s.model === "opus", "host pref lost");
+  assert(Array.isArray(s.permissions.allow) && s.permissions.allow[0] === "Bash(ls:*)",
+    "permission allowlist lost");
+' "$INNER/settings.json"
+
+# No host settings.json → minimal bypass settings are written
+rm "$HOSTC/settings.json" "$INNER/settings.json"
+bash "$SD" >/dev/null 2>&1
+check "fallback settings written without host settings.json" node -e '
+  const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  if (s.permissions.defaultMode !== "bypassPermissions") process.exit(1);
+' "$INNER/settings.json"
+
+# Malformed host settings.json → sync still succeeds, falls back to bypass settings
+printf '{"model":"opus", invalid json,,}' > "$HOSTC/settings.json"
+rm -f "$INNER/settings.json"
+check "sync survives a malformed host settings.json" bash "$SD"
+check "fallback settings written when host settings.json is invalid" node -e '
+  const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  if (s.permissions.defaultMode !== "bypassPermissions") process.exit(1);
+' "$INNER/settings.json"
+
+# A pre-existing top-level file in the store is left intact (the store is the
+# container's own persistent state, not reset from the host each start).
+rm -f "$HOSTC/settings.json"
+ln -s /etc/passwd "$INNER/settings.local.json"
+bash "$SD" >/dev/null 2>&1
+check "pre-existing store file survives the sync" test -L "$INNER/settings.local.json"
+check "subdirectory survives the sync" test -f "$INNER/projects/keep/file"
+
+# ── 7b. run.sh --logout clears the shared container login (host-side, no Docker)
+section "run.sh --logout"
+
+LOGOUT_STORE="$XDG_CONFIG_HOME/claude-devcontainer/claude-home"
+mkdir -p "$LOGOUT_STORE"
+echo '{"token":"SECRET"}'                        > "$LOGOUT_STORE/.credentials.json"
+echo '{"oauthAccount":"me","projects":{"a":1}}'  > "$LOGOUT_STORE/.claude.json"
+
+check  "logout runs (no devcontainer.json / Docker required)" \
+  bash run.sh --logout --project-dir "$PROJ"
+checkf "logout removes the shared credentials" test -f "$LOGOUT_STORE/.credentials.json"
+check  "logout strips the account but keeps other config" node -e '
+  const j = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  if (j.oauthAccount !== undefined) process.exit(1);
+  if (!j.projects || j.projects.a !== 1) process.exit(1);
+' "$LOGOUT_STORE/.claude.json"
+
+# ── 8. git hardening: read-only masks over .git/hooks and .git/config ────────
+section "git hardening (layers B + C)"
+
+# Extract the protection block and run it with mount/findmnt stubbed, so the
+# branch logic is exercised without root or touching this repo's real .git.
+GITBLOCK=$(sed -n '/Protect the host-shared .git directory/,/Start inner Docker daemon/p' \
+  "$DC/start-docker.sh" | sed '$d')
+check "git-protection block extracted" test -n "$GITBLOCK"
+
+STUBBIN="$TMP/stubbin"; mkdir -p "$STUBBIN"
+cat > "$STUBBIN/mount" <<'STUB'
+#!/usr/bin/env bash
+echo "mount $*" >> "$MOUNT_LOG"
+STUB
+cat > "$STUBBIN/findmnt" <<'STUB'
+#!/usr/bin/env bash
+exit 0   # output nothing → is_ro_mount false → proceed to mask
+STUB
+chmod +x "$STUBBIN/mount" "$STUBBIN/findmnt"
+
+run_block() {  # run_block <workdir> <logfile>
+  ( cd "$1" && PATH="$STUBBIN:$PATH" MOUNT_LOG="$2" bash -c "set -euo pipefail; $GITBLOCK" ) \
+    >/dev/null 2>&1
+}
+
+# Case 1: real .git directory with hooks + config → both masked read-only
+P1="$TMP/gitproj"; mkdir -p "$P1/.git/hooks"; echo '[core]' > "$P1/.git/config"
+run_block "$P1" "$TMP/mlog1"
+check "masks .git/hooks read-only"  grep -q "remount,ro,bind $P1/.git/hooks"  "$TMP/mlog1"
+check "masks .git/config read-only" grep -q "remount,ro,bind $P1/.git/config" "$TMP/mlog1"
+
+# Case 2: no .git → nothing mounted
+P2="$TMP/nogit"; mkdir -p "$P2"
+: > "$TMP/mlog2"; run_block "$P2" "$TMP/mlog2"
+checkf "no mount when .git is absent" test -s "$TMP/mlog2"
+
+# Case 3: .git is a file (worktree/submodule) → skipped, nothing mounted
+P3="$TMP/worktree"; mkdir -p "$P3"; echo 'gitdir: /elsewhere' > "$P3/.git"
+: > "$TMP/mlog3"; run_block "$P3" "$TMP/mlog3"
+checkf "no mount when .git is a file" test -s "$TMP/mlog3"
+
+# Idempotency: findmnt reports the target already ro → not re-masked
+cat > "$STUBBIN/findmnt" <<STUB
+#!/usr/bin/env bash
+echo "$P1/.git/hooks ro,bind"
+echo "$P1/.git/config ro,bind"
+STUB
+chmod +x "$STUBBIN/findmnt"
+: > "$TMP/mlog4"; run_block "$P1" "$TMP/mlog4"
+checkf "idempotent: skips already read-only mounts" test -s "$TMP/mlog4"
+
+# Layer A: image disables repo hooks via core.hooksPath
+check "Dockerfile sets core.hooksPath to a disabled dir" \
+  grep -q 'core.hooksPath /etc/git-hooks-disabled' "$DC/Dockerfile"
+
+# ── 9. broker: .env → brokered secrets (import.mjs) ──────────────────────────
+section "broker import (.env conversion)"
+
+BP="$TMP/brokerproj"; BS="$TMP/brokerstore"; mkdir -p "$BP" "$BS"
+cat > "$BP/.env" <<'ENV'
+# app config
+APP_ENV=local
+PORT=3000
+MAIL_HOST=smtp.example.test
+MAIL_PORT=587
+MAIL_USERNAME=mailuser
+MAIL_PASSWORD=super-secret-mail-pw
+STRIPE_SECRET_KEY=sk_test_51AbcDEFreal0000
+OPENAI_API_KEY=sk-realopenaikey0000
+SOME_API_TOKEN=eyJ0longrandomtokenvalue1234567890
+ENV
+check "import.mjs runs" \
+  node broker/import.mjs --env "$BP/.env" --store-dir "$BS" --project demo --recipes broker/recipes.json
+
+check "secrets.env is 0600" test "$(stat -c '%a' "$BS/secrets.env")" = "600"
+check "store has real SMTP password"   grep -qx 'MAIL_PASSWORD=super-secret-mail-pw' "$BS/secrets.env"
+check "store has real Stripe key"      grep -qx 'STRIPE_SECRET_KEY=sk_test_51AbcDEFreal0000' "$BS/secrets.env"
+check "store has real OpenAI key"      grep -qx 'OPENAI_API_KEY=sk-realopenaikey0000' "$BS/secrets.env"
+checkf "store excludes non-secrets"    grep -q 'APP_ENV' "$BS/secrets.env"
+
+check "manifest is valid + correct" node -e '
+  const m = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  const a = (c, msg) => { if (!c) { console.error(msg); process.exit(1); } };
+  a(m.smtp.length === 1, "smtp service");
+  a(m.smtp[0].upstreamHost === "smtp.example.test" && m.smtp[0].upstreamPort === "587", "smtp upstream");
+  a(m.smtp[0].passwordRef === "MAIL_PASSWORD", "smtp passwordRef");
+  const stripe = m.http.find(h => h.name === "stripe");
+  a(stripe && stripe.hosts.includes("api.stripe.com") && stripe.header === "Authorization", "stripe http rule");
+  a(m.http.some(h => h.name === "openai"), "openai http rule");
+  a(m.unrouted.includes("SOME_API_TOKEN"), "unrouted secret reported");
+' "$BS/broker.manifest.json"
+
+# rewritten .env: placeholders, blanked creds, relay host, untouched non-secrets
+check  "rewrite: Stripe placeholder"     grep -qx 'STRIPE_SECRET_KEY=brokered_stripe_placeholder' "$BP/.env"
+check  "rewrite: SMTP creds blanked"     grep -qx 'MAIL_PASSWORD=' "$BP/.env"
+check  "rewrite: SMTP host → relay alias" grep -qx 'MAIL_HOST=cdev-smtp' "$BP/.env"
+check  "rewrite: SMTP port → relay port"  grep -qx 'MAIL_PORT=587' "$BP/.env"
+check  "rewrite: non-secrets untouched"  grep -qx 'APP_ENV=local' "$BP/.env"
+check  "rewrite: comments preserved"     grep -qx '# app config' "$BP/.env"
+checkf "rewrite: real Stripe value gone from .env"   grep -q 'sk_test_51AbcDEFreal0000' "$BP/.env"
+checkf "rewrite: real SMTP password gone from .env"  grep -q 'super-secret-mail-pw' "$BP/.env"
+
+# ── 9a. broker re-import is a merge (adding a secret keeps the old ones) ──────
+section "broker re-import (merge, not clobber)"
+
+# .env now holds placeholders/blanks. Add ONE new secret and re-run: re-import
+# must merge into the existing store, keeping the previously brokered values.
+printf '\nSENDGRID_API_KEY=SG.realsendgridkey000000\n' >> "$BP/.env"
+check "re-import runs on the rewritten .env" \
+  node broker/import.mjs --env "$BP/.env" --store-dir "$BS" --project demo --recipes broker/recipes.json
+
+check "merge keeps real SMTP password"  grep -qx 'MAIL_PASSWORD=super-secret-mail-pw' "$BS/secrets.env"
+check "merge keeps real Stripe key"     grep -qx 'STRIPE_SECRET_KEY=sk_test_51AbcDEFreal0000' "$BS/secrets.env"
+check "merge keeps real OpenAI key"     grep -qx 'OPENAI_API_KEY=sk-realopenaikey0000' "$BS/secrets.env"
+check "merge adds the new SendGrid key" grep -qx 'SENDGRID_API_KEY=SG.realsendgridkey000000' "$BS/secrets.env"
+check "merge preserves the SMTP group + adds the new HTTP rule" node -e '
+  const m = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  const a = (c, msg) => { if (!c) { console.error(msg); process.exit(1); } };
+  a(m.smtp.length === 1 && m.smtp[0].upstreamHost === "smtp.example.test", "smtp group lost on re-import");
+  a(m.http.some(h => h.name === "stripe"), "stripe rule lost on re-import");
+  a(m.http.some(h => h.name === "sendgrid"), "new sendgrid rule missing");
+' "$BS/broker.manifest.json"
+check "re-import re-brokers the new secret in .env" \
+  grep -qx 'SENDGRID_API_KEY=brokered_sendgrid_placeholder' "$BP/.env"
+
+# --check is a dry run: reports PENDING and writes nothing
+BEFORE=$(cat "$BP/.env")
+CHECK_OUT=$(node broker/import.mjs --env "$BP/.env" --store-dir "$BS" --project demo --recipes broker/recipes.json --check)
+check "--check reports the unrouted secret as PENDING" grep -qx 'PENDING=1' <<<"$CHECK_OUT"
+check "--check writes nothing to .env" test "$BEFORE" = "$(cat "$BP/.env")"
+
+# ── 9b. broker: runtime render (postfix env + transport flags) ───────────────
+section "broker render (runtime config)"
+
+RENDER_OUT=$(node broker/render.mjs --store-dir "$BS")
+check "render reports SMTP present" grep -qx 'HAS_SMTP=1' <<<"$RENDER_OUT"
+check "render reports HTTP present" grep -qx 'HAS_HTTP=1' <<<"$RENDER_OUT"
+check "postfix.env is 0600" test "$(stat -c '%a' "$BS/postfix.env")" = "600"
+check "postfix.env points at upstream relay" grep -qxF 'RELAYHOST=[smtp.example.test]:587' "$BS/postfix.env"
+check "postfix.env carries real upstream password" grep -qx 'RELAYHOST_PASSWORD=super-secret-mail-pw' "$BS/postfix.env"
+checkf "postfix.env not exposed in project tree" test -e "$BP/postfix.env"
+
+# ── 10. broker: mitmproxy credential-injection addon ─────────────────────────
+section "broker mitm addon (inject + no-leak)"
+
+if command -v python3 >/dev/null 2>&1; then
+  STUB="$TMP/pystub"; mkdir -p "$STUB/mitmproxy"
+  : > "$STUB/mitmproxy/__init__.py"
+  printf 'class HTTPFlow: pass\n' > "$STUB/mitmproxy/http.py"
+  printf 'class _L:\n def info(self,*a,**k): pass\n def warn(self,*a,**k): pass\nlog=_L()\n' > "$STUB/mitmproxy/ctx.py"
+  cat > "$TMP/addon_test.py" <<PY
+import os, sys, base64, importlib.util
+sys.path.insert(0, "$STUB")
+os.environ["CDEV_MANIFEST"] = "$BS/broker.manifest.json"
+os.environ["CDEV_SECRETS"]  = "$BS/secrets.env"
+spec = importlib.util.spec_from_file_location("mi", "broker/mitm-inject.py")
+mi = importlib.util.module_from_spec(spec); spec.loader.exec_module(mi)
+assert mi._render("Bearer \${VALUE}", "abc") == "Bearer abc"
+assert mi._render("\${VALUE}", "tok") == "tok"
+assert mi._render("Basic \${BASIC:api:VALUE}", "k") == "Basic " + base64.b64encode(b"api:k").decode()
+assert mi._render("Basic \${BASIC:VALUE:}", "s") == "Basic " + base64.b64encode(b"s:").decode()
+inj = mi.Injector(); inj.load()
+class Req:
+    def __init__(s, h): s.pretty_host = h; s.headers = {}
+class Flow:
+    def __init__(s, h): s.request = Req(h)
+f = Flow("api.stripe.com"); inj.request(f)
+assert f.request.headers.get("Authorization") == "Bearer sk_test_51AbcDEFreal0000"
+f = Flow("API.STRIPE.COM"); inj.request(f)
+assert f.request.headers.get("Authorization") == "Bearer sk_test_51AbcDEFreal0000"
+f = Flow("evil.com"); f.request.headers["Authorization"] = "Bearer brokered_stripe_placeholder"; inj.request(f)
+assert f.request.headers["Authorization"] == "Bearer brokered_stripe_placeholder"
+PY
+  check "render templates + inject allowlisted + no-leak to evil.com" python3 "$TMP/addon_test.py"
+else
+  echo "  skip mitm addon test (python3 not installed)"
+fi
+
+# ── 11. broker wizard (per-var walk, recipe creation, --detect) ──────────────
+section "broker wizard"
+
+WP="$TMP/wizproj"; WS="$TMP/wizstore"; mkdir -p "$WP"
+cat > "$WP/.env" <<'ENV'
+APP_ENV=local
+MAIL_HOST=smtp.example.test
+MAIL_PORT=587
+MAIL_USERNAME=u
+MAIL_PASSWORD=mailpw
+STRIPE_SECRET_KEY=sk_test_51AbcDEFreal0000
+WEIRD_TOKEN=eyJ0longrandomtokenvalue1234567890
+EMPTY=
+ENV
+
+# EOF on stdin → every prompt takes its default (broker recipe matches + SMTP,
+# leave secret-with-no-recipe skipped, config plain).
+WOUT=$(node broker/wizard.mjs --env "$WP/.env" --store-dir "$WS" --project wiz </dev/null)
+check "wizard surfaces every .env var (incl. config + empty)" bash -c '
+  for v in APP_ENV MAIL_HOST MAIL_PASSWORD STRIPE_SECRET_KEY WEIRD_TOKEN EMPTY; do
+    grep -q "$v" <<<"$1" || { echo "missing $v"; exit 1; }
+  done' _ "$WOUT"
+check "wizard brokers a recipe match (Stripe)"     grep -qx 'STRIPE_SECRET_KEY=brokered_stripe_placeholder' "$WP/.env"
+check "wizard brokers the SMTP group"              grep -qx 'MAIL_HOST=cdev-smtp' "$WP/.env"
+check "wizard leaves an unrouted secret in place"  grep -q 'WEIRD_TOKEN=eyJ0' "$WP/.env"
+check "wizard populates the store"                 grep -qx 'STRIPE_SECRET_KEY=sk_test_51AbcDEFreal0000' "$WS/secrets.env"
+check "wizard records decisions" node -e '
+  const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).decisions;
+  const a = (c,m)=>{ if(!c){console.error(m);process.exit(1);} };
+  a(d.STRIPE_SECRET_KEY === "broker", "stripe decision");
+  a(d.APP_ENV === "plain", "config decision");
+  a(d.MAIL_PASSWORD === "smtp", "smtp decision");
+' "$WS/broker.decisions.json"
+check "--detect counts the still-unhandled var" bash -c '
+  [ "$(node broker/wizard.mjs --env "$1" --store-dir "$2" --project wiz --detect)" = "UNHANDLED=1" ]' _ "$WP/.env" "$WS"
+
+# Recipe creation: drive answers via a pipe (create / host / header-default / scheme 1 / id-default)
+RP1="$TMP/recipe1"; RS1="$TMP/recipe1store"; mkdir -p "$RP1"
+printf 'FOO_TOKEN=mytok-abc123\n' > "$RP1/.env"
+printf 'c\napi.foo.test\n\n1\n\n' | node broker/wizard.mjs --env "$RP1/.env" --store-dir "$RS1" --project r1 >/dev/null
+check "recipe creation writes recipes.custom.json" test -f "$XDG_CONFIG_HOME/claude-devcontainer/recipes.custom.json"
+check "recipe creation records the host"  grep -q 'api.foo.test' "$XDG_CONFIG_HOME/claude-devcontainer/recipes.custom.json"
+check "recipe creation brokers the var"   grep -qx 'FOO_TOKEN=brokered_foo-token_placeholder' "$RP1/.env"
+check "recipe creation stores real value" grep -qx 'FOO_TOKEN=mytok-abc123' "$RS1/secrets.env"
+
+# A second project with the same var name reuses the saved recipe automatically.
+RP2="$TMP/recipe2"; RS2="$TMP/recipe2store"; mkdir -p "$RP2"
+printf 'FOO_TOKEN=othertok-xyz789\n' > "$RP2/.env"
+node broker/wizard.mjs --env "$RP2/.env" --store-dir "$RS2" --project r2 </dev/null >/dev/null
+check "custom recipe is reused across projects" grep -qx 'FOO_TOKEN=brokered_foo-token_placeholder' "$RP2/.env"
+check "reused recipe stores the new real value" grep -qx 'FOO_TOKEN=othertok-xyz789' "$RS2/secrets.env"
+
+# ── 12. broker store backup & restore ────────────────────────────────────────
+section "broker backup & restore"
+
+BPROJ="$TMP/bkproj"; mkdir -p "$BPROJ"
+cat > "$BPROJ/.env" <<'ENV'
+STRIPE_SECRET_KEY=sk_test_51AbcDEFreal0000
+APP_ENV=local
+ENV
+export CDEV_BROKER_BACKUP_DIR="$TMP/backups"
+BHASH=$(printf '%s' "$(realpath "$BPROJ")" | md5sum | cut -c1-8)
+BSTORE="$XDG_CONFIG_HOME/claude-devcontainer/bkproj-${BHASH}"
+BBACK="$TMP/backups/bkproj"
+
+bash ./run.sh --broker-import --project-dir "$BPROJ" </dev/null >/dev/null 2>&1
+check "import created the primary store" test -f "$BSTORE/secrets.env"
+check "import created a backup copy"     test -f "$BBACK/secrets.env"
+check "backup secrets.env is 0600"       test "$(stat -c '%a' "$BBACK/secrets.env")" = "600"
+check "backup meta records the project path" grep -q "$(realpath "$BPROJ")" "$BBACK/backup.meta.json"
+check "CDEV_BROKER_BACKUP_DIR honored (backup outside default tree)" test -d "$TMP/backups"
+
+check "restore reports already-in-sync when identical" \
+  bash -c './run.sh --broker-restore --project-dir "$1" 2>&1 | grep -q "already matches"' _ "$BPROJ"
+
+# Differing store: without --force and answering "n", the store is left untouched.
+printf 'STRIPE_SECRET_KEY=sk_test_EDITED\n' > "$BSTORE/secrets.env"
+check "restore aborts on 'n' and keeps the current store" bash -c '
+  printf "n\n" | ./run.sh --broker-restore --project-dir "$1" >/dev/null 2>&1
+  grep -qx "STRIPE_SECRET_KEY=sk_test_EDITED" "$2/secrets.env"' _ "$BPROJ" "$BSTORE"
+check "restore --force overwrites the store from the backup" bash -c '
+  ./run.sh --broker-restore --force --project-dir "$1" >/dev/null 2>&1
+  grep -qx "STRIPE_SECRET_KEY=sk_test_51AbcDEFreal0000" "$2/secrets.env"' _ "$BPROJ" "$BSTORE"
+
+# Lost primary → restore repopulates it.
+rm -f "$BSTORE/secrets.env"
+check "restore repopulates a lost store" bash -c '
+  ./run.sh --broker-restore --project-dir "$1" >/dev/null 2>&1
+  grep -qx "STRIPE_SECRET_KEY=sk_test_51AbcDEFreal0000" "$2/secrets.env"' _ "$BPROJ" "$BSTORE"
+
+NOBK="$TMP/nobk"; mkdir -p "$NOBK"; printf 'X=1\n' > "$NOBK/.env"
+checkf "restore errors when there is no backup" ./run.sh --broker-restore --project-dir "$NOBK"
+checkf "refuses a backup dir inside the project" \
+  bash -c 'CDEV_BROKER_BACKUP_DIR="$1/inside" ./run.sh --broker-restore --project-dir "$1"' _ "$BPROJ"
+
+# Source the backup helpers to exercise sync directly (named sidecars, change
+# detection, and the lost-primary warning that preserves the backup).
+SFNS="$TMP/brokerfns.sh"
+{
+  echo 'info(){ :; }'; echo 'warn(){ echo "WARN:$*"; }'; echo 'success(){ :; }'; echo 'err(){ echo "ERR:$*" >&2; exit 1; }'
+  awk '/# 8-char hash of the absolute path keeps/,/broker_mitm_name\(\) \{/' run.sh
+  awk '/# ── Broker store backup/,/# Runs at most once per day/' run.sh | sed '/# Runs at most once per day/d'
+} > "$SFNS"
+check "backup-helper fixture extracted" test -s "$SFNS"
+check "sidecar names include the project" \
+  bash -c 'PROJECT_DIR=/x PROJECT_NAME=demo; source "$1"; [[ "$(broker_mitm_name)" == cdev-mitm-demo-* && "$(broker_smtp_name)" == cdev-smtp-demo-* ]]' _ "$SFNS"
+
+printf 'STRIPE_SECRET_KEY=sk_test_CHANGED\nAPP_ENV=local\n' > "$BSTORE/secrets.env"
+( PROJECT_DIR="$(realpath "$BPROJ")" PROJECT_NAME=bkproj; source "$SFNS"; broker_backup_sync ) >/dev/null 2>&1
+check "sync updates the backup when the store changes" grep -qx 'STRIPE_SECRET_KEY=sk_test_CHANGED' "$BBACK/secrets.env"
+
+: > "$BSTORE/secrets.env"   # primary now empty/lost
+SYNC_OUT=$( PROJECT_DIR="$(realpath "$BPROJ")" PROJECT_NAME=bkproj; source "$SFNS"; broker_backup_sync 2>&1 )
+check "sync warns when the primary store is lost" grep -q 'WARN:' <<<"$SYNC_OUT"
+check "sync preserves the backup when the primary is lost" grep -qx 'STRIPE_SECRET_KEY=sk_test_CHANGED' "$BBACK/secrets.env"
+unset CDEV_BROKER_BACKUP_DIR
+
+# ── Summary ───────────────────────────────────────────────────────────────────
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[[ $FAIL -eq 0 ]]

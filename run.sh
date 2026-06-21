@@ -6,7 +6,7 @@
 # Prerequisites:
 #   - Sysbox installed on the host  (run setup.sh once per machine)
 #   - .devcontainer/ present in the project  (run setup.sh once per project)
-#   - ANTHROPIC_API_KEY exported in your shell
+#   - A Claude account — you log in once inside the container on first run
 #
 # Usage:
 #   ./run.sh                              # uses current directory, opens claude
@@ -33,7 +33,15 @@ UPDATE_INTERVAL=$((24 * 3600))   # check at most once per day
 PROJECT_DIR="$PWD"
 OPEN_SHELL=false
 OPEN_STOP=false
+OPEN_LOGOUT=false
 OPEN_REBUILD=false
+OPEN_BROKER_IMPORT=false
+OPEN_BROKER_RESTORE=false
+FORCE=false
+NO_BROKER_PROMPT="${CDEV_NO_BROKER_PROMPT:-false}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+BROKER_DIR="${SCRIPT_DIR}/broker"
 
 # ── Argument parsing ──────────────────────────────────────────────────────────
 
@@ -42,9 +50,14 @@ while [[ $# -gt 0 ]]; do
     --project-dir)
       [[ $# -gt 1 ]] || { printf 'Error: --project-dir requires an argument\n' >&2; exit 1; }
       PROJECT_DIR="$2"; shift 2 ;;
-    --shell)       OPEN_SHELL=true;   shift ;;
-    --stop)        OPEN_STOP=true;    shift ;;
-    --rebuild)     OPEN_REBUILD=true; shift ;;
+    --shell)           OPEN_SHELL=true;          shift ;;
+    --stop)            OPEN_STOP=true;           shift ;;
+    --logout)          OPEN_LOGOUT=true;         shift ;;
+    --rebuild)         OPEN_REBUILD=true;        shift ;;
+    --broker-import)   OPEN_BROKER_IMPORT=true;  shift ;;
+    --broker-restore)  OPEN_BROKER_RESTORE=true; shift ;;
+    --force)           FORCE=true;               shift ;;
+    --no-broker-prompt) NO_BROKER_PROMPT=true;   shift ;;
     --help)
       cat <<'HELP'
 Usage: ./run.sh [OPTIONS]
@@ -53,13 +66,20 @@ Options:
   --project-dir DIR   Target project directory (default: current directory)
   --shell             Open a bash session instead of Claude Code
   --stop              Stop the running devcontainer
+  --logout            Log every devcontainer out of Claude (clears the shared login)
   --rebuild           Rebuild the container image, then open the session
+  --broker-import     Run the secret wizard: walk this project's .env and decide
+                      per variable what to broker (real values move to a host-only
+                      store; .env is rewritten to placeholders)
+  --broker-restore    Restore this project's secret store from its backup copy
+  --force             Skip confirmation prompts (--broker-restore)
+  --no-broker-prompt  Don't auto-launch the secret wizard on unhandled .env vars
   --help              Show this message
 
 Prerequisites:
   - Sysbox installed on the host (run setup.sh once per machine)
   - .devcontainer/ present in the project (run setup.sh once per project)
-  - Authenticated via Claude team account on the host (run claude once to log in)
+  - A Claude account (you log in once inside the container on first run)
 
 Examples:
   ./run.sh                               open Claude in the current project
@@ -67,6 +87,7 @@ Examples:
   ./run.sh --shell                       open a bash session instead
   ./run.sh --rebuild                     rebuild image then open Claude
   ./run.sh --stop                        stop the running container
+  ./run.sh --logout                      log every devcontainer out of Claude
 HELP
       exit 0
       ;;
@@ -75,13 +96,222 @@ HELP
 done
 
 PROJECT_DIR=$(realpath "$PROJECT_DIR")
+PROJECT_NAME=$(basename "$PROJECT_DIR")
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 info()    { printf '\e[0;34m[run]\e[0m %s\n' "$*"; }
 success() { printf '\e[0;32m[ok]\e[0m %s\n' "$*"; }
+warn()    { printf '\e[0;33m[warn]\e[0m %s\n' "$*"; }
 err()     { printf '\e[0;31m[err]\e[0m %s\n' "$*" >&2; exit 1; }
 update()  { printf '\e[0;33m[update]\e[0m %s\n' "$*"; }
+
+# ── Broker helpers ────────────────────────────────────────────────────────────
+# Per-project host store (outside any container mount): holds the real secret
+# values, the manifest, the mitmproxy CA, and the generated postfix env-file.
+MITM_IMAGE="mitmproxy/mitmproxy:latest"
+SMTP_IMAGE="boky/postfix:latest"
+
+# 8-char hash of the absolute path keeps two same-named projects distinct.
+broker_hash() { printf '%s' "$PROJECT_DIR" | md5sum | cut -c1-8; }
+broker_store_dir() {
+  printf '%s/claude-devcontainer/%s-%s' "${XDG_CONFIG_HOME:-$HOME/.config}" "$PROJECT_NAME" "$(broker_hash)"
+}
+broker_active() { [[ -f "$(broker_store_dir)/broker.manifest.json" ]]; }
+# Sidecar/network names embed the project name so `docker ps` is readable; the
+# hash suffix keeps them unique. The in-container DNS aliases (cdev-mitm/cdev-smtp)
+# are fixed and set via --network-alias, so renaming these does not affect the app.
+broker_net()       { printf 'cdev-broker-%s-%s' "$PROJECT_NAME" "$(broker_hash)"; }
+broker_smtp_name() { printf 'cdev-smtp-%s-%s'   "$PROJECT_NAME" "$(broker_hash)"; }
+broker_mitm_name() { printf 'cdev-mitm-%s-%s'   "$PROJECT_NAME" "$(broker_hash)"; }
+
+# Start the per-project broker sidecars BEFORE the agent container, so the
+# mitmproxy CA exists when the agent's postStart trusts it. Idempotent.
+broker_up() {
+  broker_active || return 0
+  local store net has_smtp=0 has_http=0
+  store=$(broker_store_dir)
+
+  # render postfix.env (secrets) + learn which transports are configured.
+  # Parse only the two boolean facts render.mjs is contracted to print; never
+  # eval its stdout — render.mjs lives in the read-write workspace.
+  local _render_out
+  _render_out=$(node "${BROKER_DIR}/render.mjs" --store-dir "$store") \
+    || { warn "Broker: render.mjs failed; skipping broker sidecars."; return 0; }
+  grep -qx 'HAS_SMTP=1' <<<"$_render_out" && has_smtp=1
+  grep -qx 'HAS_HTTP=1' <<<"$_render_out" && has_http=1
+
+  net=$(broker_net)
+  docker network inspect "$net" >/dev/null 2>&1 || docker network create "$net" >/dev/null
+
+  if [[ "$has_http" == "1" ]]; then
+    mkdir -p "${store}/mitmproxy"
+    if ! docker ps -q --filter "name=^$(broker_mitm_name)$" | grep -q .; then
+      docker rm -f "$(broker_mitm_name)" >/dev/null 2>&1 || true
+      info "Starting credential-injection proxy (mitmproxy)..."
+      docker run -d --rm --name "$(broker_mitm_name)" \
+        --network "$net" --network-alias cdev-mitm \
+        -v "${store}/mitmproxy:/home/mitmproxy/.mitmproxy" \
+        -v "${BROKER_DIR}/mitm-inject.py:/cdev/mitm-inject.py:ro" \
+        -v "${store}/broker.manifest.json:/cdev/broker.manifest.json:ro" \
+        -v "${store}/secrets.env:/cdev/secrets.env:ro" \
+        -e CDEV_MANIFEST=/cdev/broker.manifest.json \
+        -e CDEV_SECRETS=/cdev/secrets.env \
+        "$MITM_IMAGE" \
+        mitmdump --quiet --listen-port 8080 --set block_global=false \
+                 -s /cdev/mitm-inject.py >/dev/null \
+        || err "Failed to start mitmproxy broker."
+    fi
+    # Wait for the CA so the agent's postStart (start-docker.sh) can trust it.
+    local ca="${store}/mitmproxy/mitmproxy-ca-cert.pem"
+    local _w; for _w in $(seq 1 15); do [[ -f "$ca" ]] && break; sleep 1; done
+    [[ -f "$ca" ]] || warn "mitmproxy CA not generated within 15s — HTTPS injection may fail this session."
+  fi
+
+  if [[ "$has_smtp" == "1" ]]; then
+    if ! docker ps -q --filter "name=^$(broker_smtp_name)$" | grep -q .; then
+      docker rm -f "$(broker_smtp_name)" >/dev/null 2>&1 || true
+      info "Starting SMTP relay (postfix)..."
+      docker run -d --rm --name "$(broker_smtp_name)" \
+        --network "$net" --network-alias cdev-smtp \
+        --env-file "${store}/postfix.env" \
+        "$SMTP_IMAGE" >/dev/null \
+        || err "Failed to start SMTP relay broker."
+    fi
+  fi
+}
+
+# After the agent container is up, attach it to the broker network so it can
+# resolve cdev-mitm / cdev-smtp, and emit --remote-env args for the session.
+BROKER_ENV_ARGS=()
+broker_connect() {
+  broker_active || return 0
+  local net cid mitm_ca
+  net=$(broker_net)
+  cid=$(docker ps -q --filter "label=devcontainer.local_folder=${PROJECT_DIR}" | head -1)
+  [[ -n "$cid" ]] || { warn "Broker: could not find agent container to attach to network."; return 0; }
+  docker network connect "$net" "$cid" 2>/dev/null || true   # ignore "already connected"
+
+  if docker ps -q --filter "name=^$(broker_mitm_name)$" | grep -q .; then
+    BROKER_ENV_ARGS+=(
+      --remote-env "HTTP_PROXY=http://cdev-mitm:8080"
+      --remote-env "HTTPS_PROXY=http://cdev-mitm:8080"
+      --remote-env "http_proxy=http://cdev-mitm:8080"
+      --remote-env "https_proxy=http://cdev-mitm:8080"
+      --remote-env "NO_PROXY=localhost,127.0.0.1,cdev-smtp"
+      # Trust the mitmproxy CA: system bundle (curl/git/openssl, refreshed by
+      # start-docker.sh) for most tools; NODE_EXTRA_CA_CERTS for Node.
+      --remote-env "NODE_EXTRA_CA_CERTS=/usr/local/share/cdev-ca/mitmproxy-ca-cert.pem"
+      --remote-env "REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt"
+    )
+    mitm_ca="$(broker_store_dir)/mitmproxy/mitmproxy-ca-cert.pem"
+    [[ -f "$mitm_ca" ]] || warn "Broker: mitmproxy CA not generated yet — HTTPS injection may fail on first request."
+  fi
+}
+
+broker_teardown() {
+  broker_active || return 0
+  docker rm -f "$(broker_mitm_name)" "$(broker_smtp_name)" >/dev/null 2>&1 || true
+  docker network rm "$(broker_net)" >/dev/null 2>&1 || true
+}
+
+# ── Broker store backup ──────────────────────────────────────────────────────
+# A second host-only copy of the secret store so an accidental delete / reimage
+# doesn't lose the only copy. Same 0600 host file — never in the project tree or
+# a container mount. Location is configurable; default sits beside the stores.
+broker_backup_base() {
+  printf '%s' "${CDEV_BROKER_BACKUP_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/_backups}"
+}
+broker_backup_dir() {
+  local base dir meta
+  base=$(realpath -m "$(broker_backup_base)")
+  # Never let the backup land inside the project (it would be bind-mounted and
+  # become readable by the agent — the exact thing the broker prevents).
+  case "$base/" in
+    "$PROJECT_DIR"/*) err "CDEV_BROKER_BACKUP_DIR must be outside the project directory ($PROJECT_DIR)." ;;
+  esac
+  dir="${base}/${PROJECT_NAME}"
+  meta="${dir}/backup.meta.json"
+  # Name collision: a backup already exists for a DIFFERENT project path → use
+  # a hash-suffixed dir so we don't clobber the other project's backup.
+  if [[ -f "$meta" ]] && ! grep -q "\"projectPath\": \"${PROJECT_DIR//\//\\/}\"" "$meta" 2>/dev/null; then
+    dir="${base}/${PROJECT_NAME}-$(broker_hash)"
+    warn "Backup name collision for '${PROJECT_NAME}' — using ${dir}."
+  fi
+  printf '%s' "$dir"
+}
+
+# Copy the irreplaceable store files to the backup when they differ. Regenerable
+# artifacts (mitmproxy CA, postfix.env) are not backed up.
+broker_backup_sync() {
+  broker_active || return 0
+  local store backup src dst
+  store=$(broker_store_dir)
+  src="${store}/secrets.env"
+  # If the primary looks lost but a backup exists, do NOT overwrite the backup.
+  if [[ ! -s "$src" ]]; then
+    backup=$(broker_backup_dir)
+    if [[ -s "${backup}/secrets.env" ]]; then
+      warn "Secret store for '${PROJECT_NAME}' looks empty/lost — restore it with: cdev-broker-restore"
+    fi
+    return 0
+  fi
+  backup=$(broker_backup_dir)
+  dst="${backup}/secrets.env"
+  if [[ -f "$dst" ]] && cmp -s "$src" "$dst" \
+     && cmp -s "${store}/broker.manifest.json" "${backup}/broker.manifest.json" 2>/dev/null; then
+    return 0   # already in sync
+  fi
+  mkdir -p "$backup"; chmod 700 "$backup" 2>/dev/null || true
+  cp "$src" "$dst"; chmod 600 "$dst" 2>/dev/null || true
+  cp "${store}/broker.manifest.json" "${backup}/broker.manifest.json" 2>/dev/null || true
+  if [[ -f "${store}/broker.decisions.json" ]]; then
+    cp "${store}/broker.decisions.json" "${backup}/broker.decisions.json" 2>/dev/null || true
+  fi
+  printf '{\n  "project": "%s",\n  "projectPath": "%s",\n  "storeHash": "%s",\n  "backedUpAt": "%s"\n}\n' \
+    "$PROJECT_NAME" "$PROJECT_DIR" "$(broker_hash)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    > "${backup}/backup.meta.json"
+  info "Secret store backed up to ${backup}."
+}
+
+# Manual restore: compare the backup with the primary store and, on difference,
+# repopulate the primary from the backup (prompting unless --force).
+broker_backup_restore() {
+  local store backup
+  store=$(broker_store_dir)
+  backup=$(broker_backup_dir)
+  [[ -s "${backup}/secrets.env" ]] \
+    || err "No backup found for '${PROJECT_NAME}' at ${backup}."
+
+  if [[ -f "${store}/secrets.env" ]] && cmp -s "${store}/secrets.env" "${backup}/secrets.env"; then
+    info "Secret store for '${PROJECT_NAME}' already matches the backup — nothing to restore."
+    return 0
+  fi
+
+  if [[ -s "${store}/secrets.env" ]]; then
+    warn "The current store and the backup differ:"
+    local only_backup only_primary
+    only_backup=$(comm -23 \
+      <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "${backup}/secrets.env" | sort -u) \
+      <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "${store}/secrets.env" | sort -u) | tr -d '=' | paste -sd' ' -)
+    only_primary=$(comm -13 \
+      <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "${backup}/secrets.env" | sort -u) \
+      <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "${store}/secrets.env" | sort -u) | tr -d '=' | paste -sd' ' -)
+    [[ -n "$only_backup" ]]  && warn "  only in backup : ${only_backup}"
+    [[ -n "$only_primary" ]] && warn "  only in current: ${only_primary}"
+    warn "  (values may also differ for keys present in both)"
+    if [[ "$FORCE" != true ]]; then
+      read -rp "Overwrite the current store with the backup? [y/N] " CONFIRM
+      [[ "${CONFIRM,,}" == "y" ]] || { info "Aborted. Nothing changed."; return 0; }
+    fi
+  fi
+
+  mkdir -p "$store"
+  cp "${backup}/secrets.env" "${store}/secrets.env"; chmod 600 "${store}/secrets.env" 2>/dev/null || true
+  [[ -f "${backup}/broker.manifest.json" ]]  && cp "${backup}/broker.manifest.json"  "${store}/broker.manifest.json"
+  [[ -f "${backup}/broker.decisions.json" ]] && cp "${backup}/broker.decisions.json" "${store}/broker.decisions.json"
+  success "Restored secret store for '${PROJECT_NAME}' from ${backup}."
+}
 
 # Runs at most once per day. Spawns three background jobs in parallel
 # (devcontainer CLI, Sysbox CE, Claude Code inside the container),
@@ -158,6 +388,68 @@ check_updates() {
 [[ -d "$PROJECT_DIR" ]] \
   || err "Project directory does not exist: $PROJECT_DIR"
 
+[[ "$PROJECT_NAME" =~ ^[a-zA-Z0-9_.-]+$ ]] \
+  || err "Project name '${PROJECT_NAME}' contains characters that are unsafe in JSON/shell. Rename the directory."
+
+# ── Broker store restore (no Docker required) ─────────────────────────────────
+if [[ "$OPEN_BROKER_RESTORE" == true ]]; then
+  broker_backup_restore
+  exit 0
+fi
+
+# ── Broker wizard (no Docker required) ────────────────────────────────────────
+if [[ "$OPEN_BROKER_IMPORT" == true ]]; then
+  command -v node >/dev/null 2>&1 || err "node is required for the secret wizard."
+  [[ -f "${PROJECT_DIR}/.env" ]] \
+    || err "No .env found in ${PROJECT_DIR}."
+  STORE=$(broker_store_dir); mkdir -p "$STORE"
+  node "${BROKER_DIR}/wizard.mjs" \
+    --env "${PROJECT_DIR}/.env" --store-dir "$STORE" \
+    --project "$PROJECT_NAME" --recipes "${BROKER_DIR}/recipes.json" \
+    || err "Secret wizard failed."
+  broker_backup_sync
+  broker_active && info "Next 'cdev' in this project will start the broker automatically."
+  exit 0
+fi
+
+# ── Logout (no Docker required) ───────────────────────────────────────────────
+# Every devcontainer shares one credential store, so logging out is a single
+# host-side operation that takes effect everywhere. Best-effort server-side
+# revoke first (if Docker is up and a container is running), then the local wipe
+# is the guarantee. The host's own ~/.claude is never touched.
+if [[ "$OPEN_LOGOUT" == true ]]; then
+  CLAUDE_HOME_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/claude-home"
+
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    CONTAINER_ID=$(docker ps -q \
+      --filter "label=devcontainer.local_folder=${PROJECT_DIR}" 2>/dev/null \
+      | head -1 || true)
+    if [[ -n "$CONTAINER_ID" ]]; then
+      info "Revoking the container's Claude grant..."
+      docker exec "$CONTAINER_ID" claude /logout >/dev/null 2>&1 || true
+    fi
+  fi
+
+  # Guaranteed local logout: drop the credentials and the account record from the
+  # shared store so every devcontainer starts logged out on its next session.
+  rm -f "${CLAUDE_HOME_STORE}/.credentials.json"
+  if [[ -f "${CLAUDE_HOME_STORE}/.claude.json" ]] && command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("fs");
+      const p = process.argv[1];
+      try {
+        const j = JSON.parse(fs.readFileSync(p, "utf8"));
+        delete j.oauthAccount;
+        fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
+      } catch { /* malformed — leave it; the missing credentials file is enough */ }
+    ' "${CLAUDE_HOME_STORE}/.claude.json" 2>/dev/null || true
+  fi
+
+  success "Logged out of Claude for all devcontainers."
+  info "A container with a live session keeps its token until that session exits."
+  exit 0
+fi
+
 command -v docker >/dev/null 2>&1 \
   || err "Docker is not installed or not in PATH."
 
@@ -211,7 +503,42 @@ if [[ "$OPEN_REBUILD" == true ]]; then
   success "Image rebuilt."
 fi
 
+# ── 3c. Secret wizard for unhandled .env vars ────────────────────────────────
+# On every run, if .env has variables not yet decided (brokered or acknowledged
+# plain), launch the wizard so new secrets don't silently end up plain-injected.
+# Skipped when not a TTY (tests/CI), with --shell, or via --no-broker-prompt.
+if [[ "$OPEN_SHELL" == false && "$NO_BROKER_PROMPT" != true \
+      && -s "${PROJECT_DIR}/.env" && -t 0 ]] \
+   && command -v node >/dev/null 2>&1; then
+  STORE=$(broker_store_dir)
+  _unhandled=$(node "${BROKER_DIR}/wizard.mjs" \
+    --env "${PROJECT_DIR}/.env" --store-dir "$STORE" \
+    --project "$PROJECT_NAME" --recipes "${BROKER_DIR}/recipes.json" --detect 2>/dev/null \
+    | sed -n 's/^UNHANDLED=//p')
+  if [[ "${_unhandled:-0}" -gt 0 ]]; then
+    info "${_unhandled} variable(s) in .env have not been handled by the secret broker."
+    mkdir -p "$STORE"
+    node "${BROKER_DIR}/wizard.mjs" \
+      --env "${PROJECT_DIR}/.env" --store-dir "$STORE" \
+      --project "$PROJECT_NAME" --recipes "${BROKER_DIR}/recipes.json" \
+      || warn "Secret wizard exited non-zero — continuing."
+    broker_backup_sync
+  fi
+fi
+
 # ── 4. Start the container (no-op if already running) ────────────────────────
+
+# Remember whether the container was already up — .env variables are injected
+# per-session either way, but the message should make that explicit.
+WAS_RUNNING=false
+docker ps -q --filter "label=devcontainer.local_folder=${PROJECT_DIR}" 2>/dev/null \
+  | grep -q . && WAS_RUNNING=true
+
+# Bring up the broker sidecars first (no-op unless a manifest exists), so the
+# mitmproxy CA is generated before the agent's postStart tries to trust it.
+# Tear them down on exit so secrets only live in broker memory during a session.
+broker_up
+trap 'broker_teardown' EXIT
 
 info "Starting devcontainer (building image on first run — this may take a few minutes)..."
 # When stdout is captured via $(), devcontainer detects the missing TTY and routes
@@ -219,9 +546,9 @@ info "Starting devcontainer (building image on first run — this may take a few
 # strip spinner \r chars, show everything live via tee /dev/tty, and save to a temp
 # file so we can extract the final JSON outcome line.
 up_tmp=$(mktemp)
-trap 'rm -f "$up_tmp"' EXIT
+trap 'rm -f "$up_tmp"; broker_teardown' EXIT
 devcontainer up --workspace-folder "$PROJECT_DIR" 2>&1 \
-  | tr -d '\r' | tee /dev/tty > "$up_tmp" \
+  | tr -d '\r' | grep -v '(Reading database' | tee /dev/tty > "$up_tmp" \
   || err "devcontainer up failed — see output above."
 UP_JSON=$(grep '"outcome"' "$up_tmp" | tail -1)
 
@@ -231,18 +558,83 @@ Result: $UP_JSON"
 
 success "Container is up."
 
+# Attach the agent to the broker network and collect proxy/CA env for the session.
+broker_connect
+
+# Keep the off-machine backup of the secret store current (picks up manual edits
+# / rotations to secrets.env). No-op unless the broker is active for this project.
+broker_backup_sync
+
 # ── 5. Software update notifications (once per day) ───────────────────────────
 check_updates
 
 # ── 6. Open Claude Code (or a shell) inside the container ────────────────────
 
+# Parse .env from the project directory into `export KEY=VALUE` lines
+# (printf %q so any value survives bash re-parsing). The lines are piped into
+# the container over stdin — unlike --remote-env they never appear in the
+# host's process list — and staged in a root-only file that the session
+# sources and deletes before claude starts. Re-parsed on every run, so editing
+# .env and re-running this script refreshes the variables in an already-running
+# container without a restart.
+ENV_EXPORTS=""
+ENV_COUNT=0
+if [[ -f "${PROJECT_DIR}/.env" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+    line="${line#export }"
+    [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+    _key="${BASH_REMATCH[1]}"
+    _val="${BASH_REMATCH[2]}"
+    [[ "$_val" =~ ^\"(.*)\"$ || "$_val" =~ ^\'(.*)\'$ ]] && _val="${BASH_REMATCH[1]}"
+    ENV_EXPORTS+="export ${_key}=$(printf '%q' "$_val")"$'\n'
+    ENV_COUNT=$((ENV_COUNT + 1))
+  done < "${PROJECT_DIR}/.env"
+fi
+
 if [[ "$OPEN_SHELL" == true ]]; then
   info "Opening bash session inside container..."
-  devcontainer exec --workspace-folder "$PROJECT_DIR" -- bash -l
+  devcontainer exec --workspace-folder "$PROJECT_DIR" \
+    "${BROKER_ENV_ARGS[@]}" -- bash -l
 else
+  # Stage parsed .env variables in the container (root-only file, via stdin).
+  if (( ENV_COUNT > 0 )); then
+    printf '%s' "$ENV_EXPORTS" | devcontainer exec --workspace-folder "$PROJECT_DIR" -- \
+      bash -c 'umask 077 && cat > /root/.cdev-env' \
+      || err "Failed to stage .env variables in the container."
+    if [[ "$WAS_RUNNING" == true ]]; then
+      info "Container already running — refreshed ${ENV_COUNT} variable(s) from .env for this session."
+    else
+      info "Loaded ${ENV_COUNT} variable(s) from .env for this session."
+    fi
+  else
+    # No usable .env — clear any staging file left behind by a killed session
+    # so stale secrets can't leak into this one.
+    devcontainer exec --workspace-folder "$PROJECT_DIR" -- rm -f /root/.cdev-env \
+      2>/dev/null || true
+  fi
+
+  # Mask .env with an empty bind mount inside the container (host file untouched).
+  # Sysbox grants CAP_SYS_ADMIN inside the container so the mount call works.
+  # Guard is on file existence, not on whether any vars were parsed, so a
+  # comments-only .env is still masked.
+  if [[ -f "${PROJECT_DIR}/.env" ]]; then
+    _env_path="/workspaces/${PROJECT_NAME}/.env"
+    devcontainer exec --workspace-folder "$PROJECT_DIR" -- \
+      bash -c "tmp=\$(mktemp) && mount --bind \"\$tmp\" '${_env_path}' && rm -f \"\$tmp\"" \
+      2>/dev/null || true
+  fi
+
   info "Opening Claude Code session inside container..."
-  # claude runs as an interactive TUI — devcontainer exec inherits the calling
-  # terminal's TTY, so colours and keyboard input work normally.
-  # If you see display issues, use --shell to inspect the environment first.
-  devcontainer exec --workspace-folder "$PROJECT_DIR" --remote-env IS_SANDBOX=1 -- claude
+  # The wrapper sources and deletes the staged env file before claude starts, so
+  # secrets then live only in the session's process environment. No /logout on
+  # exit: the container holds its OWN persistent Claude login (a separate OAuth
+  # grant in the shared store), so it survives across sessions and never touches
+  # the host's grant. Use `cdev-logout` to revoke the container's login.
+  devcontainer exec --workspace-folder "$PROJECT_DIR" \
+    --remote-env IS_SANDBOX=1 \
+    "${BROKER_ENV_ARGS[@]}" \
+    -- bash -ic 'if [ -f /root/.cdev-env ]; then set -a; . /root/.cdev-env; set +a; rm -f /root/.cdev-env; fi; claude'
+  info "Session closed — container login preserved (host untouched)."
 fi
