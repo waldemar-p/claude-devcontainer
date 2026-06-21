@@ -65,7 +65,9 @@ check "devcontainer.json is valid JSON with expected content" node -e '
     "host .claude-host mount not read-only");
   assert(c.mounts.some(m => /target=\/root\/\.claude,/.test(m) && !m.includes("readonly")),
     "writable /root/.claude store mount missing");
-  assert(c.forwardPorts.includes(4000), "port not forwarded");
+  assert(!("forwardPorts" in c), "forwardPorts should not be used (CLI ignores it)");
+  assert(c.appPort.includes("127.0.0.1:14000:4000"), "extra --port not published loopback-only at +10000");
+  assert(c.appPort.includes("127.0.0.1:13000:3000"), "standard port 3000 not published loopback-only at 13000");
   assert(c.containerEnv.GIT_AUTHOR_NAME === process.argv[2], "git author name (JSON escaping)");
   assert(c.containerEnv.GIT_COMMITTER_EMAIL === "test@example.com", "git committer email");
   assert(c.remoteUser === "root", "remoteUser");

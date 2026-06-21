@@ -8,7 +8,7 @@
 # Usage:
 #   ./setup.sh                             # target = current directory
 #   ./setup.sh --project-dir ~/code/myapp
-#   ./setup.sh --port 8080                 # override forwarded port (default: 3000)
+#   ./setup.sh --port 8090                 # publish an extra port (on top of the standard set)
 #   ./setup.sh --node-version 20           # override auto-detected Node.js version
 #   ./setup.sh --sysbox-version 0.6.3      # override the pinned default Sysbox version
 #   ./setup.sh --force                     # overwrite existing config without prompting
@@ -20,7 +20,13 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # ── Defaults ─────────────────────────────────────────────────────────────────
 
 PROJECT_DIR="$PWD"
-PORT=3000
+PORT=""              # optional extra container port, added to the standard set
+
+# Popular dev-server ports published for every project so nothing needs
+# per-project reconfiguration. Each container port is published to the host on
+# (container port + 10000) — a predictable, scarcely-used host range that avoids
+# clashing with services already running on the host's standard ports.
+STD_PORTS=(3000 3001 4200 5000 5173 8000 8080 8888 9000)
 NODE_VERSION=""      # empty = auto-detect from host
 SYSBOX_VERSION=""    # empty = use the pinned default
 CLAUDE_CODE_VERSION=""  # empty = auto-detect from host, else pinned default
@@ -43,7 +49,10 @@ Usage: ./setup.sh [OPTIONS]
 
 Options:
   --project-dir DIR       Target project directory (default: current directory)
-  --port PORT             Port to forward from the container (default: 3000)
+  --port PORT             Extra container port to publish, on top of the
+                          standard set (3000 3001 4200 5000 5173 8000 8080
+                          8888 9000). Each is published on the host at
+                          (port + 10000), e.g. container 3000 → localhost:13000.
   --node-version VERSION  Node.js major version to install (default: auto-detected)
   --sysbox-version VER    Sysbox CE version to install (default: pinned, checksum-verified)
   --force                 Overwrite existing .devcontainer/ without prompting
@@ -135,7 +144,7 @@ if [[ "$FILES_ONLY" == false ]]; then
 fi
 [[ -d "$PROJECT_DIR" ]] \
   || err "Project directory does not exist: $PROJECT_DIR"
-[[ "$PORT" =~ ^[0-9]+$ && "$PORT" -ge 1 && "$PORT" -le 65535 ]] \
+[[ -z "$PORT" || ( "$PORT" =~ ^[0-9]+$ && "$PORT" -ge 1 && "$PORT" -le 65535 ) ]] \
   || err "Invalid port: $PORT (must be 1–65535)"
 [[ "$PROJECT_NAME" =~ ^[a-zA-Z0-9_.-]+$ ]] \
   || err "Project name '${PROJECT_NAME}' contains characters that are unsafe in JSON/shell. Rename the directory."
@@ -257,9 +266,9 @@ fi
 info "Project : $PROJECT_NAME  ($PROJECT_DIR)"
 if [[ "$FILES_ONLY" == false ]]; then
   info "Distro  : $DISTRO_ID ($PKG_FAMILY, $ARCH_RAW)"
-  info "Node.js : $NODE_VERSION  |  Sysbox : $SYSBOX_VERSION  |  Port : $PORT"
+  info "Node.js : $NODE_VERSION  |  Sysbox : $SYSBOX_VERSION  |  Ports : standard set${PORT:+ + $PORT} → host +10000"
 else
-  info "Node.js : $NODE_VERSION  |  Port : $PORT  (files-only mode — host install skipped)"
+  info "Node.js : $NODE_VERSION  |  Ports : standard set${PORT:+ + $PORT} → host +10000  (files-only mode — host install skipped)"
 fi
 
 # ── 4. Install Sysbox on the host (skipped if already present) ────────────────
@@ -449,12 +458,24 @@ fi
 
 # ── 6. devcontainer.json ──────────────────────────────────────────────────────
 # Uses <<EOF (unquoted) so bash expands $PROJECT_NAME, $NODE_VERSION,
-# $CLAUDE_CODE_VERSION, $PORT, $VOLUME_NAME and $GIT_ENV_JSON. \${localEnv:...}
+# $CLAUDE_CODE_VERSION, $APP_PORTS_JSON, $VOLUME_NAME and $GIT_ENV_JSON. \${localEnv:...}
 # is escaped so it arrives as a literal devcontainer variable.
 # remoteUser: "root" — required so Claude Code can manage the inner Docker daemon.
 # Sysbox provides host isolation, so container-root does not mean host-root.
 
 info "Writing devcontainer.json..."
+
+# Publish the standard port set (plus any --port extra) via "appPort" — which the
+# devcontainer CLI honors (it maps to `docker -p`). "forwardPorts" is a VS Code-only
+# feature the CLI ignores, so it is NOT used here. Each container port is published
+# to the host on 127.0.0.1 at (port + 10000), e.g. 3000 → localhost:13000. The
+# explicit 127.0.0.1 keeps publishing loopback-only (docker -p defaults to 0.0.0.0).
+_app_ports=("${STD_PORTS[@]}")
+[[ -n "$PORT" ]] && _app_ports+=("$PORT")
+APP_PORTS_JSON=$(printf '%s\n' "${_app_ports[@]}" | sort -un \
+  | while read -r p; do printf '    "127.0.0.1:%d:%d",\n' "$((p + 10000))" "$p"; done)
+APP_PORTS_JSON=${APP_PORTS_JSON%,}   # drop trailing comma from the last entry
+
 cat > "${DEVCONTAINER_DIR}/devcontainer.json" <<EOF
 {
 ${GIT_ENV_JSON}
@@ -475,7 +496,9 @@ ${GIT_ENV_JSON}
     "source=\${localEnv:HOME}/.claude,target=/root/.claude-host,type=bind,consistency=cached,readonly=true",
     "source=${BROKER_STORE}/mitmproxy,target=/usr/local/share/cdev-ca,type=bind,readonly=true"
   ],
-  "forwardPorts": [${PORT}],
+  "appPort": [
+${APP_PORTS_JSON}
+  ],
   "postCreateCommand": "bash -c '[ ! -f package.json ] || npm install'",
   "postStartCommand": ".devcontainer/start-docker.sh",
   "remoteUser": "root"

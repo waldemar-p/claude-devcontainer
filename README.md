@@ -17,7 +17,7 @@ Inside the container, Claude runs with all permission prompts bypassed, as conta
 
 | File | Role |
 |------|------|
-| `devcontainer.json` | Container config: Sysbox runtime, mounts, forwarded port, git identity |
+| `devcontainer.json` | Container config: Sysbox runtime, mounts, published ports, git identity |
 | `Dockerfile` | Ubuntu 24.04 + Docker CE + Node.js + Claude Code + dev tools (ripgrep, jq, less) |
 | `start-docker.sh` | Runs on every container start: syncs Claude config from the host, starts the inner Docker daemon |
 | `git-guard.sh` | Installed as `/usr/local/bin/git` in the image — blocks `git push` (see below) |
@@ -70,7 +70,34 @@ On the first `cdev` the container image is built (a few minutes) and you log in 
 - `cdev-rebuild` rebuilds the image (e.g. to pick up a Claude Code update), then opens a session.
 - `cdev-shell` opens plain bash in the same container for debugging — no Claude, no `.env` masking.
 - `cdev-logout` logs every devcontainer out of Claude (clears the shared container login); the host is unaffected.
-- Run your app inside the container on the forwarded port (default `3000`, see `--port`) and open it from the host browser at `localhost:3000`.
+- Run your app inside the container and open it from the host browser — see [Accessing your dev server](#accessing-your-dev-server) below.
+
+## Accessing your dev server
+
+A standard set of popular dev-server ports is published for every project, so you never have to
+reconfigure forwarding per project. Each container port maps to the host at **container port +
+10000** — a predictable, scarcely-used range chosen so it won't collide with services already
+running on your host's usual ports.
+
+| Framework / use | Container port | Open on host |
+|-----------------|----------------|--------------|
+| Node / React / Next / Express | 3000 | `http://localhost:13000` |
+| Secondary Node service | 3001 | `http://localhost:13001` |
+| Angular | 4200 | `http://localhost:14200` |
+| Flask / .NET | 5000 | `http://localhost:15000` |
+| Vite | 5173 | `http://localhost:15173` |
+| Django / FastAPI / `http.server` | 8000 | `http://localhost:18000` |
+| Webpack / generic / Java | 8080 | `http://localhost:18080` |
+| Jupyter | 8888 | `http://localhost:18888` |
+| PHP / misc | 9000 | `http://localhost:19000` |
+
+Two things to know:
+
+- **Bind to `0.0.0.0`, not `127.0.0.1`.** A server listening only on localhost inside the
+  container isn't reachable from the host. Most frameworks need a flag: `vite --host`,
+  `next dev -H 0.0.0.0`, `python3 -m http.server --bind 0.0.0.0`.
+- **Need another port?** Pass `--port N` to `setup.sh` (or `cdev-setup`) to publish one extra
+  container port — it lands on the host at `N + 10000` like the rest.
 
 ## Commands
 
@@ -109,7 +136,7 @@ All commands accept the flags of the underlying scripts.
 | Flag | Description |
 |------|-------------|
 | `--project-dir DIR` | Target project (default: current directory) |
-| `--port PORT` | Port to forward from the container (default: `3000`) |
+| `--port PORT` | Publish one extra container port on top of the [standard set](#accessing-your-dev-server) (host = port + 10000) |
 | `--node-version N` | Node.js major version (default: auto-detected from host) |
 | `--sysbox-version X.Y.Z` | Sysbox CE version (default: pinned, checksum-verified) |
 | `--force` | Overwrite existing `.devcontainer/` without prompting |
@@ -255,7 +282,7 @@ Each project gets a dedicated Docker volume for its inner image cache, named `<p
 Runs entirely on the host — needs only bash, git and node (shellcheck is used if installed); no Docker, Sysbox, sudo or network. It tests the real shipped code, not copies: `setup.sh` runs in `--files-only` mode against throwaway projects, and the generated `git-guard.sh` / `start-docker.sh` are exercised directly. Covered:
 
 - syntax + shellcheck for all scripts
-- generated `devcontainer.json` validity (Sysbox runtime, read-only `.claude` mount, port, git identity incl. JSON escaping)
+- generated `devcontainer.json` validity (Sysbox runtime, read-only `.claude` mount, published ports incl. loopback `+10000` mapping, git identity incl. JSON escaping)
 - `.gitignore` amendment (append, idempotency, trailing-newline repair, no file created when absent)
 - input validation (unsafe project names, bad port/Node version)
 - **git-guard: `push` blocked in every form — including `git push --no-verify` — while `commit -m push`, `stash push`, `log --grep push` etc. pass through**
@@ -275,7 +302,7 @@ What keeps the host safe:
 - No push credentials (SSH keys, credential helpers, `.git-credentials`) ever enter the container; `git push` is additionally blocked by a wrapper.
 - `.git/hooks` and `.git/config` are re-mounted read-only on container start, so the container can't plant hooks/config that the host later executes.
 - Brokered secrets (when enabled) never enter the container at all — the real value lives only in a host-only store and is injected by sibling-container brokers, so it can't be read or exfiltrated by the agent.
-- Ports are forwarded to localhost only.
+- Published ports are bound to `127.0.0.1` only (the generated `appPort` entries pin the loopback address, so they are never exposed on the host's network interfaces).
 
 Residual risks to be aware of:
 
