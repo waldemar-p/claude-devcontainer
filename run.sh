@@ -17,6 +17,8 @@
 #   ./run.sh --help                       # show this message
 set -euo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
 # ── Pinned CLI version ────────────────────────────────────────────────────────
 # Bump after testing: npm info @devcontainers/cli version
 DEVCONTAINER_CLI_VERSION="0.75.0"
@@ -184,11 +186,11 @@ fi
 
 [[ -f "${PROJECT_DIR}/.devcontainer/devcontainer.json" ]] \
   || err "No .devcontainer/devcontainer.json found in $PROJECT_DIR
-Run setup.sh first:  ~/Projects/claude-devcontainer/setup.sh --project-dir $PROJECT_DIR"
+Run setup.sh first:  ${SCRIPT_DIR}/setup.sh --project-dir $PROJECT_DIR"
 
 docker info 2>/dev/null | grep -q "sysbox-runc" \
   || err "Sysbox is not registered with Docker.
-Run setup.sh to install it:  ~/Projects/claude-devcontainer/setup.sh"
+Run setup.sh to install it:  ${SCRIPT_DIR}/setup.sh"
 
 # ── 3. Ensure @devcontainers/cli is installed ─────────────────────────────────
 

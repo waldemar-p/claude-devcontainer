@@ -15,6 +15,8 @@
 #   ./setup.sh --help                      # show this message
 set -euo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
 # ── Defaults ─────────────────────────────────────────────────────────────────
 
 PROJECT_DIR="$PWD"
@@ -511,7 +513,7 @@ box_line "  Named volume: ${VOLUME_NAME}"
 box_line "    Inner Docker image cache — survives container rebuilds."
 box_line ""
 box_line "  To open a Claude session:"
-box_line "    ~/Projects/claude-devcontainer/run.sh \\"
+box_line "    ${SCRIPT_DIR}/run.sh \\"
 box_line "      --project-dir ${PROJECT_DIR}"
 box_line ""
 box_line "  Or open in VS Code and click \"Reopen in Container\"."

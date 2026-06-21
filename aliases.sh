@@ -2,7 +2,7 @@
 # aliases.sh — shell functions for claude-devcontainer.
 # Source this file from ~/.bashrc or ~/.zshrc:
 #
-#   source ~/Projects/claude-devcontainer/aliases.sh
+#   source ~/.local/share/claude-devcontainer/aliases.sh
 
 # Bypass the custom cd() from ~/.bash_profile that runs ls -la after every
 # directory change — if used inside $(...), its output would be captured into

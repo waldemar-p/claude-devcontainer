@@ -16,11 +16,14 @@ Isolated Claude Code sessions inside a [Sysbox](https://github.com/nestybox/sysb
 
 ## Installation
 
-Clone or place this repo at `~/Projects/claude-devcontainer`, then add the aliases to your shell:
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/waldemar-p/claude-devcontainer/main/install.sh)
+```
+
+This clones the repo to `~/.local/share/claude-devcontainer` and wires the shell aliases into `~/.zshrc` / `~/.bashrc`. Then reload your shell:
 
 ```bash
-echo 'source ~/Projects/claude-devcontainer/aliases.sh' >> ~/.zshrc
-source ~/.zshrc
+source ~/.zshrc   # or ~/.bashrc
 ```
 
 ## Quick start
