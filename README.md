@@ -31,11 +31,21 @@ Inside the container, Claude runs with all permission prompts bypassed, as conta
 
 ## Installation
 
+Recommended — clone, then run the installer (so you can read `install.sh` before running it):
+
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/waldemar-p/claude-devcontainer/main/install.sh)
+git clone https://github.com/waldemar-p/claude-devcontainer.git ~/.local/share/claude-devcontainer
+~/.local/share/claude-devcontainer/install.sh
 ```
 
-This clones the repo to `~/.local/share/claude-devcontainer` and wires the shell aliases into `~/.zshrc` / `~/.bashrc`. Then reload your shell:
+Or the one-liner — **review the script first**, since it runs with your shell's privileges:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/waldemar-p/claude-devcontainer/main/install.sh | less   # read it
+bash <(curl -fsSL https://raw.githubusercontent.com/waldemar-p/claude-devcontainer/main/install.sh)   # then run it
+```
+
+Either way the installer clones (or updates) the repo at `~/.local/share/claude-devcontainer` and wires the shell aliases into `~/.zshrc` / `~/.bashrc`. Then reload your shell:
 
 ```bash
 source ~/.zshrc   # or ~/.bashrc
@@ -101,7 +111,7 @@ All commands accept the flags of the underlying scripts.
 | `--project-dir DIR` | Target project (default: current directory) |
 | `--port PORT` | Port to forward from the container (default: `3000`) |
 | `--node-version N` | Node.js major version (default: auto-detected from host) |
-| `--sysbox-version X.Y.Z` | Sysbox CE version (default: latest from GitHub) |
+| `--sysbox-version X.Y.Z` | Sysbox CE version (default: pinned, checksum-verified) |
 | `--force` | Overwrite existing `.devcontainer/` without prompting |
 | `--files-only` | Only write `.devcontainer/` files; skip Sysbox install and Docker checks (used by `test.sh`) |
 | `--help` | Show usage |

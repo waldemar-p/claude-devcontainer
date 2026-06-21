@@ -10,7 +10,7 @@
 #   ./setup.sh --project-dir ~/code/myapp
 #   ./setup.sh --port 8080                 # override forwarded port (default: 3000)
 #   ./setup.sh --node-version 20           # override auto-detected Node.js version
-#   ./setup.sh --sysbox-version 0.6.3      # override auto-fetched Sysbox version
+#   ./setup.sh --sysbox-version 0.6.3      # override the pinned default Sysbox version
 #   ./setup.sh --force                     # overwrite existing config without prompting
 #   ./setup.sh --help                      # show this message
 set -euo pipefail
@@ -22,7 +22,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PROJECT_DIR="$PWD"
 PORT=3000
 NODE_VERSION=""      # empty = auto-detect from host
-SYSBOX_VERSION=""    # empty = fetch latest from GitHub
+SYSBOX_VERSION=""    # empty = use the pinned default
+CLAUDE_CODE_VERSION=""  # empty = auto-detect from host, else pinned default
 FORCE=false
 FILES_ONLY=false     # true = write .devcontainer/ files only, skip host install
 
@@ -44,7 +45,7 @@ Options:
   --project-dir DIR       Target project directory (default: current directory)
   --port PORT             Port to forward from the container (default: 3000)
   --node-version VERSION  Node.js major version to install (default: auto-detected)
-  --sysbox-version VER    Sysbox CE version to install (default: latest from GitHub)
+  --sysbox-version VER    Sysbox CE version to install (default: pinned, checksum-verified)
   --force                 Overwrite existing .devcontainer/ without prompting
   --files-only            Only write .devcontainer/ files; skip Sysbox install
                           and Docker checks (used by test.sh)
@@ -72,24 +73,51 @@ success() { printf '\e[0;32m[ ok ]\e[0m %s\n' "$*"; }
 warn()    { printf '\e[0;33m[warn]\e[0m %s\n' "$*"; }
 err()     { printf '\e[0;31m[err]\e[0m %s\n' "$*" >&2; exit 1; }
 
-# Downloads a .sha256 sidecar from the same URL and verifies the file.
-# Warns and continues if the sidecar is unreachable (e.g. offline or CDN gap).
+# Repo-pinned SHA256 checksums for the default Sysbox release, keyed by artifact
+# filename. Committed here on purpose: verifying against a checksum fetched from
+# the same server as the download gives no protection if that server (or the
+# path to it) is compromised — an attacker would serve a matching hash. A hash
+# committed to this repo is independent of the download path. Update together
+# with SYSBOX_DEFAULT_VERSION.
+declare -A SYSBOX_SHA256=(
+  ["sysbox-ce_0.6.6-0.linux_amd64.deb"]="87cfa5cad97dc5dc1a243d6d88be1393be75b93a517dc1580ecd8a2801c2777a"
+  ["sysbox-ce_0.6.6-0.linux_arm64.deb"]="640014411de589f4e09f8383dc53b3c7785575be13d5573d4addbd597f858d56"
+)
+
+# verify_checksum <file> <url> <artifact-name>
+# If <artifact-name> is pinned in SYSBOX_SHA256 (the default release), the check
+# is STRICT — a mismatch is fatal, never skipped. For an overridden version with
+# no repo-pinned hash, fall back to the upstream .sha256 sidecar when published,
+# and warn-and-continue only if there is none.
 verify_checksum() {
-  local file="$1" url="$2"
+  local file="$1" url="$2" name="${3:-$(basename "$url")}"
+  local actual; actual=$(sha256sum "$file" | awk '{print $1}')
+
+  if [[ -n "${SYSBOX_SHA256[$name]:-}" ]]; then
+    local expected="${SYSBOX_SHA256[$name]}"
+    [[ "$expected" == "$actual" ]] \
+      || err "Checksum mismatch for ${name} (repo-pinned).
+Expected: $expected
+Actual  : $actual
+Refusing to install a package that does not match the pinned checksum."
+    info "Checksum verified (repo-pinned)."
+    return 0
+  fi
+
   local sha_url="${url}.sha256"
   local sha_tmp; sha_tmp=$(mktemp)
   if curl -fsSL "$sha_url" -o "$sha_tmp" 2>/dev/null; then
     local expected; expected=$(awk '{print $1}' "$sha_tmp")
-    local actual;   actual=$(sha256sum "$file" | awk '{print $1}')
     rm -f "$sha_tmp"
     [[ "$expected" == "$actual" ]] \
-      || err "Checksum mismatch for $(basename "$file").
+      || err "Checksum mismatch for ${name}.
 Expected: $expected
 Actual  : $actual"
-    info "Checksum verified."
+    info "Checksum verified (upstream sidecar)."
   else
-    warn "Could not fetch checksum from ${sha_url} — skipping verification."
     rm -f "$sha_tmp"
+    warn "No repo-pinned checksum for ${name} and no upstream sidecar at ${sha_url}."
+    warn "Installing an UNVERIFIED package — pin its checksum or use the default version."
   fi
 }
 
@@ -128,25 +156,28 @@ fi
 [[ "$NODE_VERSION" -ge 18 ]] \
   || warn "Node.js ${NODE_VERSION} is end-of-life. Consider 20 or 22 (--node-version 22)."
 
-# ── 2. Auto-detect latest Sysbox version from GitHub ─────────────────────────
-
-if [[ -z "$SYSBOX_VERSION" && "$FILES_ONLY" == false ]]; then
-  info "Fetching latest Sysbox CE version from GitHub..."
-  SYSBOX_VERSION=$(
-    curl -fsSL https://api.github.com/repos/nestybox/sysbox/releases/latest \
-      2>/dev/null \
-      | grep '"tag_name"' \
-      | sed 's/.*"v\([^"]*\)".*/\1/'
-  ) || true
-
-  if [[ -z "$SYSBOX_VERSION" ]]; then
-    SYSBOX_VERSION="0.6.4"
-    warn "Could not reach GitHub — falling back to Sysbox ${SYSBOX_VERSION}. Override with --sysbox-version."
-  else
-    info "Latest Sysbox CE: ${SYSBOX_VERSION}"
-  fi
+# ── 1b. Claude Code version (auto-detect from host, pinned fallback) ──────────
+# Pinned into the image as a build arg so rebuilds are reproducible instead of
+# silently pulling whatever npm currently calls "latest". run.sh's daily update
+# check nudges `cdev-rebuild` when a newer release ships.
+CLAUDE_CODE_DEFAULT_VERSION="2.1.185"
+if [[ -z "$CLAUDE_CODE_VERSION" ]] && command -v claude >/dev/null 2>&1; then
+  CLAUDE_CODE_VERSION=$(claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+  [[ -n "$CLAUDE_CODE_VERSION" ]] && info "Detected Claude Code ${CLAUDE_CODE_VERSION} on host."
 fi
-[[ "$FILES_ONLY" == true || "$SYSBOX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+[[ -n "$CLAUDE_CODE_VERSION" ]] || CLAUDE_CODE_VERSION="$CLAUDE_CODE_DEFAULT_VERSION"
+[[ "$CLAUDE_CODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+  || err "Invalid Claude Code version: $CLAUDE_CODE_VERSION (expected x.y.z)"
+
+# ── 2. Sysbox version (pinned default with a repo-tracked checksum) ───────────
+# The default is PINNED, not "latest", so the download can be verified against a
+# checksum committed to this repo (SYSBOX_SHA256 above). run.sh's daily update
+# check still notifies when a newer release exists; install it with
+# --sysbox-version (verified via the upstream sidecar if published, else
+# best-effort — see verify_checksum).
+SYSBOX_DEFAULT_VERSION="0.6.6"
+[[ -n "$SYSBOX_VERSION" ]] || SYSBOX_VERSION="$SYSBOX_DEFAULT_VERSION"
+[[ "$SYSBOX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
   || err "Invalid Sysbox version: $SYSBOX_VERSION (expected x.y.z format)"
 
 # ── 3. Detect distro family and CPU architecture ──────────────────────────────
@@ -240,7 +271,7 @@ install_sysbox_deb() {
   trap 'rm -f "$tmp"' RETURN
   info "Downloading $deb..."
   curl -fsSL --progress-bar "$url" -o "$tmp"
-  verify_checksum "$tmp" "$url"
+  verify_checksum "$tmp" "$url" "$deb"
   info "Installing (requires sudo)..."
   sudo apt-get install -y "$tmp"
 }
@@ -252,7 +283,7 @@ install_sysbox_rpm() {
   trap 'rm -f "$tmp"' RETURN
   info "Downloading $rpm..."
   curl -fsSL --progress-bar "$url" -o "$tmp"
-  verify_checksum "$tmp" "$url"
+  verify_checksum "$tmp" "$url" "$rpm"
   info "Installing (requires sudo)..."
   if command -v dnf >/dev/null 2>&1; then
     sudo dnf install -y "$tmp"
@@ -266,10 +297,14 @@ install_sysbox_rpm() {
 install_sysbox_arch() {
   warn "Arch Linux: Sysbox is NOT officially supported by Nestybox."
   warn "Installing via the community AUR package 'sysbox-bin'."
+  # Building an AUR package runs its PKGBUILD as code. Only skip the review
+  # prompt under --force; otherwise let the helper show the PKGBUILD first.
+  local confirm=()
+  [[ "$FORCE" == true ]] && confirm=(--noconfirm)
   if command -v yay >/dev/null 2>&1; then
-    yay -S --noconfirm sysbox-bin
+    yay -S "${confirm[@]}" sysbox-bin
   elif command -v paru >/dev/null 2>&1; then
-    paru -S --noconfirm sysbox-bin
+    paru -S "${confirm[@]}" sysbox-bin
   else
     err "No AUR helper found (tried yay, paru). Install one first.
 AUR page: https://aur.archlinux.org/packages/sysbox-bin"
@@ -293,9 +328,9 @@ restart_docker() {
 # (it runs: docker rm $(docker ps -a -q) -f).
 #
 # Data safety: named volumes (Docker volumes) and bind mounts are NOT touched
-# by docker rm — only the container's ephemeral writable layer is lost. ddev
-# stores all persistent data (databases, etc.) in named volumes, so 'ddev start'
-# after setup recreates containers cleanly with all data intact.
+# by docker rm — only each container's ephemeral writable layer is lost. Tools
+# that keep persistent data in named volumes (ddev, for example) recreate their
+# containers cleanly afterwards with all data intact.
 remove_containers_for_sysbox() {
   local all
   all=$(docker ps -aq 2>/dev/null || true)
@@ -303,7 +338,7 @@ remove_containers_for_sysbox() {
 
   warn "Sysbox requires ALL containers to be removed before Docker can restart."
   warn "Named volumes (database data, etc.) and bind-mounted project files are safe."
-  warn "Only ephemeral container layers are lost — recreate with 'ddev start', etc."
+  warn "Only ephemeral container layers are lost — recreate them afterwards (e.g. 'ddev start')."
   echo ""
   warn "Containers to be removed:"
   docker ps -a --format "  {{.ID}}  {{.Names}}  {{.Status}}" 2>/dev/null || true
@@ -332,7 +367,7 @@ remove_containers_for_sysbox() {
     docker rm -f $all
   fi
 
-  info "Containers removed. Named volumes intact — run 'ddev start' to restore ddev projects."
+  info "Containers removed. Named volumes intact — recreate your containers (e.g. 'ddev start')."
 }
 
 if [[ "$FILES_ONLY" == true ]]; then
@@ -413,9 +448,9 @@ else
 fi
 
 # ── 6. devcontainer.json ──────────────────────────────────────────────────────
-# Uses <<EOF (unquoted) so bash expands $PROJECT_NAME, $NODE_VERSION, $PORT,
-# $VOLUME_NAME and $GIT_ENV_JSON. \${localEnv:...} is escaped so it arrives as
-# a literal devcontainer variable.
+# Uses <<EOF (unquoted) so bash expands $PROJECT_NAME, $NODE_VERSION,
+# $CLAUDE_CODE_VERSION, $PORT, $VOLUME_NAME and $GIT_ENV_JSON. \${localEnv:...}
+# is escaped so it arrives as a literal devcontainer variable.
 # remoteUser: "root" — required so Claude Code can manage the inner Docker daemon.
 # Sysbox provides host isolation, so container-root does not mean host-root.
 
@@ -427,7 +462,8 @@ ${GIT_ENV_JSON}
   "build": {
     "dockerfile": "Dockerfile",
     "args": {
-      "NODE_VERSION": "${NODE_VERSION}"
+      "NODE_VERSION": "${NODE_VERSION}",
+      "CLAUDE_CODE_VERSION": "${CLAUDE_CODE_VERSION}"
     }
   },
   "runArgs": [
@@ -454,6 +490,7 @@ info "Writing Dockerfile..."
 cat > "${DEVCONTAINER_DIR}/Dockerfile" <<'EOF'
 FROM ubuntu:24.04
 ARG NODE_VERSION=22
+ARG CLAUDE_CODE_VERSION=2.1.185
 ENV DEBIAN_FRONTEND=noninteractive
 # Tell Claude Code this is an isolated sandbox environment, allowing
 # bypassPermissions mode to work even though the container runs as root.
@@ -477,13 +514,22 @@ RUN apt-get update && apt-get install -y ca-certificates curl gnupg lsb-release 
        docker-buildx-plugin docker-compose-plugin \
   && rm -rf /var/lib/apt/lists/*
 
-# ── Node.js (version passed as build arg from devcontainer.json) ──────────────
-RUN curl -fsSL https://deb.nodesource.com/setup_${NODE_VERSION}.x | bash - \
-  && apt-get install -y nodejs \
+# ── Node.js via the NodeSource signed apt repo (version from build arg) ───────
+# Mirrors the Docker CE setup above: add the key to a keyring and pin the repo
+# with signed-by so apt verifies signatures — instead of piping NodeSource's
+# setup script straight into bash.
+RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+       -o /etc/apt/keyrings/nodesource.asc \
+  && chmod a+r /etc/apt/keyrings/nodesource.asc \
+  && echo \
+       "deb [signed-by=/etc/apt/keyrings/nodesource.asc] \
+       https://deb.nodesource.com/node_${NODE_VERSION}.x nodistro main" \
+       > /etc/apt/sources.list.d/nodesource.list \
+  && apt-get update && apt-get install -y nodejs \
   && rm -rf /var/lib/apt/lists/*
 
-# ── Claude Code CLI ───────────────────────────────────────────────────────────
-RUN npm install -g @anthropic-ai/claude-code
+# ── Claude Code CLI (version pinned via build arg for reproducible images) ────
+RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
 
 # ── Git inside the container ──────────────────────────────────────────────────
 # - safe.directory '*': the workspace is bind-mounted with the host user's UID;
@@ -743,6 +789,7 @@ box_line "      --project-dir ${PROJECT_DIR}"
 box_line ""
 box_line "  Or open in VS Code and click \"Reopen in Container\"."
 box_line ""
-box_line "  Auth: log in once on the host with: claude"
-box_line "    Credentials are synced into the container automatically."
+box_line "  Auth: first 'cdev' opens Claude in the container —"
+box_line "    log in once there; it is shared across projects."
+box_line "    The host's own Claude login is never used."
 echo  "└─────────────────────────────────────────────────────────────┘"

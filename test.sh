@@ -78,6 +78,40 @@ check "devcontainer.json mounts broker CA dir" \
 check "start-docker.sh trusts broker CA when present" \
   grep -q 'cdev-ca/mitmproxy-ca-cert.pem' "$DC/start-docker.sh"
 
+# ── 2b. Build-dependency pinning (reproducible images) ───────────────────────
+section "build dependency pinning"
+
+check "Dockerfile pins claude-code via build arg" \
+  grep -qF 'npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}' "$DC/Dockerfile"
+check "Dockerfile declares CLAUDE_CODE_VERSION arg" \
+  grep -q 'ARG CLAUDE_CODE_VERSION' "$DC/Dockerfile"
+check "devcontainer.json passes CLAUDE_CODE_VERSION build arg" \
+  grep -q '"CLAUDE_CODE_VERSION"' "$DC/devcontainer.json"
+check "Dockerfile installs Node via signed apt repo" \
+  grep -q 'signed-by=/etc/apt/keyrings/nodesource.asc' "$DC/Dockerfile"
+checkf "Dockerfile does not pipe the NodeSource setup script into bash" \
+  grep -q 'deb.nodesource.com/setup_' "$DC/Dockerfile"
+
+# ── 2c. Sysbox download is checksum-pinned (not "always latest") ──────────────
+section "Sysbox checksum pinning"
+
+check "default Sysbox version is pinned"   grep -q 'SYSBOX_DEFAULT_VERSION="0.6.6"' setup.sh
+check "pinned amd64 checksum present"       grep -q 'sysbox-ce_0.6.6-0.linux_amd64.deb' setup.sh
+check "pinned arm64 checksum present"       grep -q 'sysbox-ce_0.6.6-0.linux_arm64.deb' setup.sh
+check "verify_checksum hard-fails on a pinned mismatch" \
+  grep -q 'does not match the pinned checksum' setup.sh
+checkf "setup.sh no longer auto-fetches the latest Sysbox release" \
+  grep -q 'releases/latest' setup.sh
+
+# ── 2d. Summary box reflects the container-only login model ───────────────────
+section "summary box auth message"
+
+SUMMARY=$(./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" 2>&1)
+check  "summary shows the container-login instruction" \
+  bash -c 'printf "%s" "$1" | grep -q "log in once there"' _ "$SUMMARY"
+checkf "summary drops the stale host-sync auth message" \
+  bash -c 'printf "%s" "$1" | grep -q "synced into the container automatically"' _ "$SUMMARY"
+
 # ── 3. .gitignore amendment ───────────────────────────────────────────────────
 section ".gitignore amendment"
 
