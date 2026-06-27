@@ -2,7 +2,8 @@
 
 This repo is tooling that runs **isolated Claude Code sessions** inside a
 [Sysbox](https://github.com/nestybox/sysbox) devcontainer. `setup.sh` installs Sysbox and
-writes a project's `.devcontainer/`; `run.sh` (aliased `cdev`) starts the container and opens
+writes the container definition into a host-only store (outside the project tree); `run.sh`
+(aliased `cdev`) launches the container from that definition (`--override-config`) and opens
 a session. See `README.md` for the full user-facing docs.
 
 ## Forwarded ports
@@ -37,8 +38,11 @@ Key facts when touching this:
 
 - **Sysbox is the boundary, not Claude's prompts.** The agent runs as container root with all
   permissions bypassed; container root maps to an unprivileged host user. Host safety comes
-  from Sysbox, the read-only `~/.claude` mount + per-start hard reset, the read-only `.git`
-  masks, and no push credentials ever entering the container.
+  from Sysbox, launching the container from a host-only definition (`--override-config`, so an
+  in-workspace `.devcontainer/` is ignored), a runtime check that the container actually runs
+  under `sysbox-runc`, the host `~/.claude` staying on the host (only a non-auth preferences
+  allowlist is copied into the container's store), the read-only `.git` masks, and no push
+  credentials ever entering the container.
 - **`.env` secrets** are injected per session over **stdin** (never as argv, never on disk in
   the container) and the `.env` path is masked. Anything injected as a plain env var **is
   readable by the agent by design**.

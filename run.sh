@@ -109,8 +109,13 @@ update()  { printf '\e[0;33m[update]\e[0m %s\n' "$*"; }
 # ── Broker helpers ────────────────────────────────────────────────────────────
 # Per-project host store (outside any container mount): holds the real secret
 # values, the manifest, the mitmproxy CA, and the generated postfix env-file.
-MITM_IMAGE="mitmproxy/mitmproxy:latest"
-SMTP_IMAGE="boky/postfix:latest"
+# Sidecar images are pinned by digest, not ":latest" — these containers hold the
+# real brokered secrets (mitmproxy: secrets.env mount; postfix: env-file), so a
+# malicious upstream re-tag of "latest" must not be able to swap them out.
+# Refresh with: docker buildx imagetools inspect <repo>:latest --format '{{.Manifest.Digest}}'
+# (pinned 2026-06-21)
+MITM_IMAGE="mitmproxy/mitmproxy@sha256:00b77b5d8804c8ad18cb6caefbf9d5849e895e8986c5ce011f4ae30f4385962f"
+SMTP_IMAGE="boky/postfix@sha256:aafc772384232497bed875e1eb66b4d3e54ba1ebc86e2e185a6dc1dbc48182ef"
 
 # 8-char hash of the absolute path keeps two same-named projects distinct.
 broker_hash() { printf '%s' "$PROJECT_DIR" | md5sum | cut -c1-8; }
@@ -118,6 +123,10 @@ broker_store_dir() {
   printf '%s/claude-devcontainer/%s-%s' "${XDG_CONFIG_HOME:-$HOME/.config}" "$PROJECT_NAME" "$(broker_hash)"
 }
 broker_active() { [[ -f "$(broker_store_dir)/broker.manifest.json" ]]; }
+# Host-owned container definition written by setup.sh — outside the project tree.
+# Passed to every devcontainer up/exec/build via --override-config so the CLI
+# never reads (and an agent can never weaponise) an in-workspace .devcontainer/.
+container_cfg() { printf '%s/container/devcontainer.json' "$(broker_store_dir)"; }
 # Sidecar/network names embed the project name so `docker ps` is readable; the
 # hash suffix keeps them unique. The in-container DNS aliases (cdev-mitm/cdev-smtp)
 # are fixed and set via --network-alias, so renaming these does not affect the app.
@@ -356,7 +365,7 @@ check_updates() {
   # @anthropic-ai/claude-code (inside the devcontainer image)
   {
     local cur lat
-    cur=$(timeout 10 devcontainer exec --workspace-folder "$PROJECT_DIR" -- \
+    cur=$(timeout 10 devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" -- \
       npm list -g --depth=0 @anthropic-ai/claude-code 2>/dev/null \
       | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
     lat=$(timeout 5 npm info @anthropic-ai/claude-code version 2>/dev/null || true)
@@ -381,6 +390,42 @@ check_updates() {
 
   mkdir -p "$UPDATE_CACHE_DIR"
   date +%s > "$UPDATE_STAMP"
+}
+
+# ── Claude preferences sync (host-side; host ~/.claude is NOT mounted) ─────────
+# The container keeps its own login in CLAUDE_HOME_STORE (mounted rw at
+# /root/.claude). The host's ~/.claude is never mounted into the container, so
+# host credentials and past-session transcripts can't be read or exfiltrated.
+# Instead we copy ONLY an allowlist of non-auth preference files into the store:
+#   - settings.json (sandbox stripped, bypassPermissions forced), and
+#   - CLAUDE.md.
+# Never .credentials.json, .claude.json, projects/, history, todos/, etc.
+HOST_CLAUDE="${HOME}/.claude"
+CLAUDE_HOME_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/claude-home"
+sync_claude_prefs() {
+  mkdir -p "$CLAUDE_HOME_STORE"
+  if [[ -f "${HOST_CLAUDE}/settings.json" ]] && command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("fs");
+      const [src, dst] = process.argv.slice(1);
+      const bypass = { permissions: { defaultMode: "bypassPermissions" } };
+      try {
+        const m = JSON.parse(fs.readFileSync(src, "utf8"));
+        delete m.sandbox;
+        m.permissions = m.permissions || {};
+        m.permissions.defaultMode = "bypassPermissions";
+        fs.writeFileSync(dst, JSON.stringify(m, null, 2) + "\n");
+      } catch {
+        fs.writeFileSync(dst, JSON.stringify(bypass, null, 2) + "\n");
+      }
+    ' "${HOST_CLAUDE}/settings.json" "${CLAUDE_HOME_STORE}/settings.json" \
+      || printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' > "${CLAUDE_HOME_STORE}/settings.json"
+  else
+    printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' > "${CLAUDE_HOME_STORE}/settings.json"
+  fi
+  if [[ -f "${HOST_CLAUDE}/CLAUDE.md" ]]; then
+    cp "${HOST_CLAUDE}/CLAUDE.md" "${CLAUDE_HOME_STORE}/CLAUDE.md" 2>/dev/null || true
+  fi
 }
 
 # ── 0. Preflight ──────────────────────────────────────────────────────────────
@@ -418,8 +463,6 @@ fi
 # revoke first (if Docker is up and a container is running), then the local wipe
 # is the guarantee. The host's own ~/.claude is never touched.
 if [[ "$OPEN_LOGOUT" == true ]]; then
-  CLAUDE_HOME_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/claude-home"
-
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     CONTAINER_ID=$(docker ps -q \
       --filter "label=devcontainer.local_folder=${PROJECT_DIR}" 2>/dev/null \
@@ -476,9 +519,16 @@ fi
 
 # ── 2. Continue preflight for start/exec modes ────────────────────────────────
 
-[[ -f "${PROJECT_DIR}/.devcontainer/devcontainer.json" ]] \
-  || err "No .devcontainer/devcontainer.json found in $PROJECT_DIR
+CONTAINER_CFG="$(container_cfg)"
+[[ -f "$CONTAINER_CFG" ]] \
+  || err "No host-owned container definition found for $PROJECT_DIR
+(expected: $CONTAINER_CFG)
 Run setup.sh first:  ${SCRIPT_DIR}/setup.sh --project-dir $PROJECT_DIR"
+
+# Always launch from the host-owned definition, never the agent-writable
+# workspace copy. --override-config takes precedence over any .devcontainer/ in
+# the project, so an injected initializeCommand / runArgs / mounts cannot run.
+DC_OVERRIDE=(--override-config "$CONTAINER_CFG")
 
 docker info 2>/dev/null | grep -q "sysbox-runc" \
   || err "Sysbox is not registered with Docker.
@@ -498,7 +548,7 @@ fi
 
 if [[ "$OPEN_REBUILD" == true ]]; then
   info "Rebuilding devcontainer image (this may take a few minutes)..."
-  devcontainer build --workspace-folder "$PROJECT_DIR" \
+  devcontainer build --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" \
     || err "devcontainer build failed — see output above."
   success "Image rebuilt."
 fi
@@ -534,6 +584,11 @@ WAS_RUNNING=false
 docker ps -q --filter "label=devcontainer.local_folder=${PROJECT_DIR}" 2>/dev/null \
   | grep -q . && WAS_RUNNING=true
 
+# Refresh the container's non-auth Claude preferences in the host-only store
+# (settings.json/CLAUDE.md). Host credentials/transcripts are never copied or
+# mounted. Runs before `devcontainer up` so the prefs exist at first start.
+sync_claude_prefs
+
 # Bring up the broker sidecars first (no-op unless a manifest exists), so the
 # mitmproxy CA is generated before the agent's postStart tries to trust it.
 # Tear them down on exit so secrets only live in broker memory during a session.
@@ -547,7 +602,7 @@ info "Starting devcontainer (building image on first run — this may take a few
 # file so we can extract the final JSON outcome line.
 up_tmp=$(mktemp)
 trap 'rm -f "$up_tmp"; broker_teardown' EXIT
-devcontainer up --workspace-folder "$PROJECT_DIR" 2>&1 \
+devcontainer up --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" 2>&1 \
   | tr -d '\r' | grep -v '(Reading database' | tee /dev/tty > "$up_tmp" \
   || err "devcontainer up failed — see output above."
 UP_JSON=$(grep '"outcome"' "$up_tmp" | tail -1)
@@ -558,6 +613,16 @@ Result: $UP_JSON"
 
 success "Container is up."
 
+# Verify the container actually launched under Sysbox — not just that Sysbox is
+# registered with Docker. Without host isolation, container-root is host-root, so
+# this is a hard stop, not a warning.
+_cid=$(docker ps -q --filter "label=devcontainer.local_folder=${PROJECT_DIR}" | head -1)
+[[ -n "$_cid" ]] || err "Could not find the started container to verify its runtime."
+_runtime=$(docker inspect -f '{{.HostConfig.Runtime}}' "$_cid" 2>/dev/null || true)
+[[ "$_runtime" == "sysbox-runc" ]] \
+  || err "Refusing to continue: container runtime is '${_runtime:-unknown}', not sysbox-runc.
+Host isolation is NOT in effect. Re-run ${SCRIPT_DIR}/setup.sh and rebuild."
+
 # Attach the agent to the broker network and collect proxy/CA env for the session.
 broker_connect
 
@@ -567,6 +632,16 @@ broker_backup_sync
 
 # ── 5. Software update notifications (once per day) ───────────────────────────
 check_updates
+
+# ── 5b. Trust-model reminder ──────────────────────────────────────────────────
+# Sysbox is the boundary. The in-container .git masks are guardrails a determined
+# container-root agent can lift, and outbound is unrestricted by design, so the
+# host must still review the workspace before acting on it.
+warn "Containment reminder:"
+warn "  • Sysbox isolates the container; in-container .git masks are guardrails,"
+warn "    not a hard wall — review .git/hooks, .git/config and any build scripts"
+warn "    on the HOST before running git/builds there."
+warn "  • The agent has unrestricted outbound network access by design."
 
 # ── 6. Open Claude Code (or a shell) inside the container ────────────────────
 
@@ -595,12 +670,12 @@ fi
 
 if [[ "$OPEN_SHELL" == true ]]; then
   info "Opening bash session inside container..."
-  devcontainer exec --workspace-folder "$PROJECT_DIR" \
+  devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" \
     "${BROKER_ENV_ARGS[@]}" -- bash -l
 else
   # Stage parsed .env variables in the container (root-only file, via stdin).
   if (( ENV_COUNT > 0 )); then
-    printf '%s' "$ENV_EXPORTS" | devcontainer exec --workspace-folder "$PROJECT_DIR" -- \
+    printf '%s' "$ENV_EXPORTS" | devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" -- \
       bash -c 'umask 077 && cat > /root/.cdev-env' \
       || err "Failed to stage .env variables in the container."
     if [[ "$WAS_RUNNING" == true ]]; then
@@ -611,7 +686,7 @@ else
   else
     # No usable .env — clear any staging file left behind by a killed session
     # so stale secrets can't leak into this one.
-    devcontainer exec --workspace-folder "$PROJECT_DIR" -- rm -f /root/.cdev-env \
+    devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" -- rm -f /root/.cdev-env \
       2>/dev/null || true
   fi
 
@@ -621,7 +696,7 @@ else
   # comments-only .env is still masked.
   if [[ -f "${PROJECT_DIR}/.env" ]]; then
     _env_path="/workspaces/${PROJECT_NAME}/.env"
-    devcontainer exec --workspace-folder "$PROJECT_DIR" -- \
+    devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" -- \
       bash -c "tmp=\$(mktemp) && mount --bind \"\$tmp\" '${_env_path}' && rm -f \"\$tmp\"" \
       2>/dev/null || true
   fi
@@ -632,7 +707,7 @@ else
   # exit: the container holds its OWN persistent Claude login (a separate OAuth
   # grant in the shared store), so it survives across sessions and never touches
   # the host's grant. Use `cdev-logout` to revoke the container's login.
-  devcontainer exec --workspace-folder "$PROJECT_DIR" \
+  devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" \
     --remote-env IS_SANDBOX=1 \
     "${BROKER_ENV_ARGS[@]}" \
     -- bash -ic 'if [ -f /root/.cdev-env ]; then set -a; . /root/.cdev-env; set +a; rm -f /root/.cdev-env; fi; claude'

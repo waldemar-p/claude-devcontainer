@@ -50,7 +50,11 @@ printf 'node_modules/\ndist' > "$PROJ/.gitignore"   # deliberately no trailing n
 check "setup.sh --files-only runs" \
   ./setup.sh --files-only --node-version 22 --port 4000 --project-dir "$PROJ"
 
-DC="$PROJ/.devcontainer"
+# The container definition lives host-only, outside the project tree, in the
+# per-project store: <XDG>/claude-devcontainer/<name>-<hash>/container.
+PROJ_HASH=$(printf '%s' "$(realpath "$PROJ")" | md5sum | cut -c1-8)
+DC="$XDG_CONFIG_HOME/claude-devcontainer/myproj-${PROJ_HASH}/container"
+check "definition lives outside the project tree" test ! -e "$PROJ/.devcontainer"
 for f in devcontainer.json Dockerfile start-docker.sh git-guard.sh; do
   check "generated: $f" test -f "$DC/$f"
 done
@@ -61,10 +65,12 @@ check "devcontainer.json is valid JSON with expected content" node -e '
   const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   const assert = (cond, msg) => { if (!cond) { console.error(msg); process.exit(1); } };
   assert(c.runArgs.includes("--runtime=sysbox-runc"), "sysbox runtime missing");
-  assert(c.mounts.some(m => m.includes("/root/.claude-host") && m.includes("readonly=true")),
-    "host .claude-host mount not read-only");
+  assert(!c.mounts.some(m => m.includes("/root/.claude-host")),
+    "host ~/.claude must NOT be mounted into the container");
   assert(c.mounts.some(m => /target=\/root\/\.claude,/.test(m) && !m.includes("readonly")),
     "writable /root/.claude store mount missing");
+  assert(c.postStartCommand === "/usr/local/bin/cdev-start",
+    "postStartCommand must be the baked-in path, not a workspace file");
   assert(!("forwardPorts" in c), "forwardPorts should not be used (CLI ignores it)");
   assert(c.appPort.includes("127.0.0.1:14000:4000"), "extra --port not published loopback-only at +10000");
   assert(c.appPort.includes("127.0.0.1:13000:3000"), "standard port 3000 not published loopback-only at 13000");
@@ -75,6 +81,8 @@ check "devcontainer.json is valid JSON with expected content" node -e '
 
 check "Dockerfile sets IS_SANDBOX and installs guard" \
   bash -c 'grep -q "ENV IS_SANDBOX=1" "$1" && grep -q "COPY git-guard.sh /usr/local/bin/git" "$1"' _ "$DC/Dockerfile"
+check "Dockerfile bakes start-docker.sh into the image" \
+  grep -q 'COPY start-docker.sh /usr/local/bin/cdev-start' "$DC/Dockerfile"
 check "devcontainer.json mounts broker CA dir" \
   grep -q 'target=/usr/local/share/cdev-ca' "$DC/devcontainer.json"
 check "start-docker.sh trusts broker CA when present" \
@@ -102,7 +110,7 @@ check "pinned amd64 checksum present"       grep -q 'sysbox-ce_0.6.6-0.linux_amd
 check "pinned arm64 checksum present"       grep -q 'sysbox-ce_0.6.6-0.linux_arm64.deb' setup.sh
 check "verify_checksum hard-fails on a pinned mismatch" \
   grep -q 'does not match the pinned checksum' setup.sh
-checkf "setup.sh no longer auto-fetches the latest Sysbox release" \
+checkf "setup.sh does not auto-fetch the latest Sysbox release" \
   grep -q 'releases/latest' setup.sh
 
 # ── 2d. Summary box reflects the container-only login model ───────────────────
@@ -117,8 +125,8 @@ checkf "summary drops the stale host-sync auth message" \
 # ── 3. .gitignore amendment ───────────────────────────────────────────────────
 section ".gitignore amendment"
 
-check "appends .devcontainer/" grep -qx '.devcontainer/' "$PROJ/.gitignore"
 check "appends .env"           grep -qx '.env'           "$PROJ/.gitignore"
+check "does not append .devcontainer/" bash -c '! grep -qx ".devcontainer/" "$1"' _ "$PROJ/.gitignore"
 check "keeps existing entries" grep -qx 'node_modules/'  "$PROJ/.gitignore"
 check "repairs missing trailing newline (no merged lines)" grep -qx 'dist' "$PROJ/.gitignore"
 
@@ -200,35 +208,34 @@ check "round-trip preserves spaces, \$, backslash, empty" \
 checkf "malformed lines are not exported" grep -q 'not a valid line' "$TMP/staged"
 checkf "invalid names are not exported"   grep -q '9BAD' "$TMP/staged"
 
-# ── 7. start-docker.sh config sync (paths rebased, dockerd part cut off) ─────
-section "start-docker.sh config sync"
+# ── 7. run.sh sync_claude_prefs (host prefs allowlist → host-only store) ──────
+# Host ~/.claude is NEVER mounted into the container; run.sh copies an allowlist
+# of non-auth prefs (settings.json merged + CLAUDE.md) into the claude-home store
+# before the session. Exercise that function directly, host-only.
+section "run.sh sync_claude_prefs"
 
-HOSTC="$TMP/host-claude"; INNER="$TMP/inner-claude"
-mkdir -p "$HOSTC" "$INNER/projects/keep"
+SYNC=$(awk '/^sync_claude_prefs\(\) \{/,/^\}/' run.sh)
+run_sync() {  # run_sync <host-claude-dir> <store-dir>
+  HOST_CLAUDE="$1" CLAUDE_HOME_STORE="$2" \
+    bash -c "set -euo pipefail; $SYNC"$'\n'"sync_claude_prefs"
+}
+
+HOSTC="$TMP/host-claude"; STORE="$TMP/claude-store"
+mkdir -p "$HOSTC" "$STORE"
 echo '{"token":"HOST"}'     > "$HOSTC/.credentials.json"
 echo '{"oauthAccount":"h"}' > "$HOSTC/.claude.json"
 echo 'host memo'            > "$HOSTC/CLAUDE.md"
 cat > "$HOSTC/settings.json" <<'JSON'
 {"model":"opus","sandbox":{"enabled":true},"permissions":{"defaultMode":"plan","allow":["Bash(ls:*)"]}}
 JSON
-# The container's OWN persistent login + memory — must survive the sync untouched
-# (host auth is never copied in).
-echo '{"token":"CONTAINER"}' > "$INNER/.credentials.json"
-echo '{"oauthAccount":"c"}'  > "$INNER/.claude.json"
-echo 'memory'                > "$INNER/projects/keep/file"
+# The container's OWN persistent login lives in the store — sync must not touch it.
+echo '{"token":"CONTAINER"}' > "$STORE/.credentials.json"
 
-SD="$TMP/start-docker-test.sh"
-# Stop before the git-hardening block — it would mount over this repo's real .git
-sed -e "s|/root/.claude-host|$HOSTC|g" \
-    -e "s|/root/.claude|$INNER|g" \
-    -e '/Protect the host-shared .git directory/i exit 0' \
-    "$DC/start-docker.sh" > "$SD"
-
-check "sync script runs" bash "$SD"
-check  "subdirectories (memory/history) survive" test -f "$INNER/projects/keep/file"
-check  "container's own login preserved" grep -q CONTAINER "$INNER/.credentials.json"
-checkf "host credentials are not copied into the store" grep -q HOST "$INNER/.credentials.json"
-check  "extra non-auth flat files copied (CLAUDE.md)" test -f "$INNER/CLAUDE.md"
+check  "sync runs" run_sync "$HOSTC" "$STORE"
+check  "non-auth pref CLAUDE.md copied into the store" test -f "$STORE/CLAUDE.md"
+check  "container's own login preserved" grep -q CONTAINER "$STORE/.credentials.json"
+checkf "host credentials are not copied into the store" grep -q HOST "$STORE/.credentials.json"
+checkf "host .claude.json is not copied into the store"  test -f "$STORE/.claude.json"
 
 check "settings merged: sandbox stripped, bypass forced, prefs kept" node -e '
   const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
@@ -238,32 +245,54 @@ check "settings merged: sandbox stripped, bypass forced, prefs kept" node -e '
   assert(s.model === "opus", "host pref lost");
   assert(Array.isArray(s.permissions.allow) && s.permissions.allow[0] === "Bash(ls:*)",
     "permission allowlist lost");
-' "$INNER/settings.json"
+' "$STORE/settings.json"
 
 # No host settings.json → minimal bypass settings are written
-rm "$HOSTC/settings.json" "$INNER/settings.json"
-bash "$SD" >/dev/null 2>&1
+rm "$HOSTC/settings.json" "$STORE/settings.json"
+run_sync "$HOSTC" "$STORE" >/dev/null 2>&1
 check "fallback settings written without host settings.json" node -e '
   const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   if (s.permissions.defaultMode !== "bypassPermissions") process.exit(1);
-' "$INNER/settings.json"
+' "$STORE/settings.json"
 
 # Malformed host settings.json → sync still succeeds, falls back to bypass settings
 printf '{"model":"opus", invalid json,,}' > "$HOSTC/settings.json"
-rm -f "$INNER/settings.json"
-check "sync survives a malformed host settings.json" bash "$SD"
+rm -f "$STORE/settings.json"
+check "sync survives a malformed host settings.json" run_sync "$HOSTC" "$STORE"
 check "fallback settings written when host settings.json is invalid" node -e '
   const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   if (s.permissions.defaultMode !== "bypassPermissions") process.exit(1);
-' "$INNER/settings.json"
+' "$STORE/settings.json"
 
-# A pre-existing top-level file in the store is left intact (the store is the
-# container's own persistent state, not reset from the host each start).
-rm -f "$HOSTC/settings.json"
-ln -s /etc/passwd "$INNER/settings.local.json"
+# ── 7a. start-docker.sh Claude config (only guarantees a bypass settings.json) ─
+# On start the script ensures a bypass settings.json exists when none does, and
+# never clobbers the container's own store files.
+section "start-docker.sh claude config"
+
+INNER="$TMP/inner-claude"; mkdir -p "$INNER/projects/keep"
+echo '{"token":"CONTAINER"}' > "$INNER/.credentials.json"
+echo 'memory'                > "$INNER/projects/keep/file"
+
+SD="$TMP/start-docker-test.sh"
+# Stop before the git-hardening block — it would mount over this repo's real .git
+sed -e "s|/root/.claude|$INNER|g" \
+    -e '/Protect the host-shared .git directory/i exit 0' \
+    "$DC/start-docker.sh" > "$SD"
+
+check "start script runs" bash "$SD"
+check "bypass settings.json written when none exists" node -e '
+  const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  if (s.permissions.defaultMode !== "bypassPermissions") process.exit(1);
+' "$INNER/settings.json"
+check  "container's own login preserved" grep -q CONTAINER "$INNER/.credentials.json"
+check  "subdirectories (memory/history) survive" test -f "$INNER/projects/keep/file"
+
+# A pre-existing settings.json in the store is left intact (not reset each start).
+echo '{"permissions":{"defaultMode":"plan"},"keep":1}' > "$INNER/settings.json"
 bash "$SD" >/dev/null 2>&1
-check "pre-existing store file survives the sync" test -L "$INNER/settings.local.json"
-check "subdirectory survives the sync" test -f "$INNER/projects/keep/file"
+check "pre-existing store settings.json survives the start" \
+  grep -q '"keep"' "$INNER/settings.json"
+check "subdirectory survives the start" test -f "$INNER/projects/keep/file"
 
 # ── 7b. run.sh --logout clears the shared container login (host-side, no Docker)
 section "run.sh --logout"

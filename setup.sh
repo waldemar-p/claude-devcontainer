@@ -32,6 +32,7 @@ SYSBOX_VERSION=""    # empty = use the pinned default
 CLAUDE_CODE_VERSION=""  # empty = auto-detect from host, else pinned default
 FORCE=false
 FILES_ONLY=false     # true = write .devcontainer/ files only, skip host install
+ALLOW_UNVERIFIED_SYSBOX=false  # opt-in to install a Sysbox .deb/.rpm with no checksum
 
 # ── Argument parsing ──────────────────────────────────────────────────────────
 
@@ -43,6 +44,7 @@ while [[ $# -gt 0 ]]; do
     --sysbox-version) SYSBOX_VERSION="$2"; shift 2 ;;
     --force)          FORCE=true;          shift   ;;
     --files-only)     FILES_ONLY=true;     shift   ;;
+    --allow-unverified-sysbox) ALLOW_UNVERIFIED_SYSBOX=true; shift ;;
     --help)
       cat <<'HELP'
 Usage: ./setup.sh [OPTIONS]
@@ -55,8 +57,10 @@ Options:
                           (port + 10000), e.g. container 3000 → localhost:13000.
   --node-version VERSION  Node.js major version to install (default: auto-detected)
   --sysbox-version VER    Sysbox CE version to install (default: pinned, checksum-verified)
-  --force                 Overwrite existing .devcontainer/ without prompting
-  --files-only            Only write .devcontainer/ files; skip Sysbox install
+  --allow-unverified-sysbox  Permit installing a --sysbox-version with no
+                          repo-pinned or upstream checksum (default: refuse)
+  --force                 Overwrite existing container definition without prompting
+  --files-only            Only write the container definition; skip Sysbox install
                           and Docker checks (used by test.sh)
   --help                  Show this message
 
@@ -125,8 +129,14 @@ Actual  : $actual"
     info "Checksum verified (upstream sidecar)."
   else
     rm -f "$sha_tmp"
-    warn "No repo-pinned checksum for ${name} and no upstream sidecar at ${sha_url}."
-    warn "Installing an UNVERIFIED package — pin its checksum or use the default version."
+    if [[ "$ALLOW_UNVERIFIED_SYSBOX" == true ]]; then
+      warn "No repo-pinned checksum for ${name} and no upstream sidecar at ${sha_url}."
+      warn "Installing an UNVERIFIED package (--allow-unverified-sysbox)."
+    else
+      err "No repo-pinned checksum for ${name} and no upstream sidecar at ${sha_url}.
+Refusing to install an unverified Sysbox package (it installs a kernel module as root).
+Use the pinned default version, or pass --allow-unverified-sysbox to override."
+    fi
   fi
 }
 
@@ -252,6 +262,16 @@ BROKER_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/${PROJECT_NA
 if [[ "$FILES_ONLY" == false ]]; then
   mkdir -p "${BROKER_STORE}/mitmproxy"
 fi
+
+# ── 3c-i. Host-owned container definition (must match run.sh container_dir) ────
+# The devcontainer.json, Dockerfile and the scripts baked into the image live
+# HERE — outside the project tree — not in the agent-writable workspace. run.sh
+# launches with `--override-config "${CONTAINER_DIR}/devcontainer.json"`, so a
+# rogue agent rewriting an in-workspace .devcontainer/ (initializeCommand on the
+# host, dropping --runtime=sysbox-runc, mounting the host root, …) has no effect:
+# the CLI never reads it. The Docker build context resolves relative to the
+# devcontainer.json location, so the COPY sources are host-owned too.
+CONTAINER_DIR="${BROKER_STORE}/container"
 
 # ── 3d. Shared container Claude home (host-only; must match run.sh CLAUDE_HOME_STORE)
 # The container's OWN persistent Claude login lives here, mounted read-write at
@@ -405,21 +425,20 @@ Docs    : https://github.com/nestybox/sysbox/blob/master/docs/user-guide/trouble
   success "Sysbox installed and active."
 fi
 
-# ── 5. Guard against overwriting existing devcontainer config ─────────────────
+# ── 5. Guard against overwriting an existing container definition ─────────────
+# The definition lives in the host-only store (CONTAINER_DIR), not the project.
 
-DEVCONTAINER_DIR="${PROJECT_DIR}/.devcontainer"
-
-if [[ -d "$DEVCONTAINER_DIR" ]]; then
+if [[ -d "$CONTAINER_DIR" ]]; then
   if [[ "$FORCE" == true ]]; then
-    warn ".devcontainer/ already exists — overwriting (--force)."
+    warn "Container definition already exists — overwriting (--force)."
   else
-    warn ".devcontainer/ already exists in $PROJECT_DIR"
-    read -rp "Overwrite existing devcontainer files? [y/N] " CONFIRM
+    warn "Container definition already exists for ${PROJECT_NAME} (${CONTAINER_DIR})"
+    read -rp "Overwrite existing container files? [y/N] " CONFIRM
     [[ "${CONFIRM,,}" == "y" ]] || { info "Aborted. No files changed."; exit 0; }
   fi
 fi
 
-mkdir -p "$DEVCONTAINER_DIR"
+mkdir -p "$CONTAINER_DIR"
 
 # ── 5b. Git identity for commits made inside the container ───────────────────
 # The container runs as root with no .gitconfig, so without this every
@@ -458,10 +477,13 @@ fi
 
 # ── 6. devcontainer.json ──────────────────────────────────────────────────────
 # Uses <<EOF (unquoted) so bash expands $PROJECT_NAME, $NODE_VERSION,
-# $CLAUDE_CODE_VERSION, $APP_PORTS_JSON, $VOLUME_NAME and $GIT_ENV_JSON. \${localEnv:...}
-# is escaped so it arrives as a literal devcontainer variable.
+# $CLAUDE_CODE_VERSION, $APP_PORTS_JSON, $VOLUME_NAME, $BROKER_STORE,
+# $CLAUDE_HOME_STORE and $GIT_ENV_JSON into absolute, host-owned values.
 # remoteUser: "root" — required so Claude Code can manage the inner Docker daemon.
 # Sysbox provides host isolation, so container-root does not mean host-root.
+# The host's own ~/.claude is intentionally NOT mounted (see start-docker.sh /
+# run.sh): the container keeps its own login, and host auth/transcripts never
+# enter the container — so there is nothing for the agent to unmask and read.
 
 info "Writing devcontainer.json..."
 
@@ -476,7 +498,7 @@ APP_PORTS_JSON=$(printf '%s\n' "${_app_ports[@]}" | sort -un \
   | while read -r p; do printf '    "127.0.0.1:%d:%d",\n' "$((p + 10000))" "$p"; done)
 APP_PORTS_JSON=${APP_PORTS_JSON%,}   # drop trailing comma from the last entry
 
-cat > "${DEVCONTAINER_DIR}/devcontainer.json" <<EOF
+cat > "${CONTAINER_DIR}/devcontainer.json" <<EOF
 {
 ${GIT_ENV_JSON}
   "name": "${PROJECT_NAME}",
@@ -493,14 +515,13 @@ ${GIT_ENV_JSON}
   "mounts": [
     "source=${VOLUME_NAME},target=/var/lib/docker,type=volume",
     "source=${CLAUDE_HOME_STORE},target=/root/.claude,type=bind,consistency=cached",
-    "source=\${localEnv:HOME}/.claude,target=/root/.claude-host,type=bind,consistency=cached,readonly=true",
     "source=${BROKER_STORE}/mitmproxy,target=/usr/local/share/cdev-ca,type=bind,readonly=true"
   ],
   "appPort": [
 ${APP_PORTS_JSON}
   ],
   "postCreateCommand": "bash -c '[ ! -f package.json ] || npm install'",
-  "postStartCommand": ".devcontainer/start-docker.sh",
+  "postStartCommand": "/usr/local/bin/cdev-start",
   "remoteUser": "root"
 }
 EOF
@@ -510,7 +531,7 @@ EOF
 # and the shell inside RUN resolves $(dpkg --print-architecture) etc. at build time.
 
 info "Writing Dockerfile..."
-cat > "${DEVCONTAINER_DIR}/Dockerfile" <<'EOF'
+cat > "${CONTAINER_DIR}/Dockerfile" <<'EOF'
 FROM ubuntu:24.04
 ARG NODE_VERSION=22
 ARG CLAUDE_CODE_VERSION=2.1.185
@@ -577,6 +598,14 @@ RUN git config --system --add safe.directory '*' \
 COPY git-guard.sh /usr/local/bin/git
 RUN chmod 0755 /usr/local/bin/git
 
+# ── Container start script baked into the image (postStartCommand) ────────────
+# Baked in from the host-owned build context (not the agent-writable workspace),
+# so the agent cannot edit the script that applies the startup masks. The build
+# context resolves relative to the host-owned devcontainer.json, so this COPY
+# source is host-owned too.
+COPY start-docker.sh /usr/local/bin/cdev-start
+RUN chmod 0755 /usr/local/bin/cdev-start
+
 # ── Claude settings: bypassPermissions only inside this container ────────────
 # Baked into the image at ~/.claude/settings.json so it never leaks to the
 # project's .claude/settings.local.json or affects Claude on the host.
@@ -591,7 +620,7 @@ EOF
 # Installed as /usr/local/bin/git in the image (see Dockerfile above).
 
 info "Writing git-guard.sh..."
-cat > "${DEVCONTAINER_DIR}/git-guard.sh" <<'EOF'
+cat > "${CONTAINER_DIR}/git-guard.sh" <<'EOF'
 #!/usr/bin/env bash
 # git wrapper: blocks `git push` inside the devcontainer so changes are
 # reviewed and pushed from the host. All other git commands pass through.
@@ -617,73 +646,38 @@ if [[ "$sub" == "push" ]]; then
 fi
 exec "$REAL_GIT" "$@"
 EOF
-chmod +x "${DEVCONTAINER_DIR}/git-guard.sh"
+chmod +x "${CONTAINER_DIR}/git-guard.sh"
 
 # ── 8. start-docker.sh ────────────────────────────────────────────────────────
 
 info "Writing start-docker.sh..."
-cat > "${DEVCONTAINER_DIR}/start-docker.sh" <<'EOF'
+cat > "${CONTAINER_DIR}/start-docker.sh" <<'EOF'
 #!/usr/bin/env bash
-# Runs on every container start (postStartCommand).
-# 1. Hard-resets Claude config from the read-only host mount.
+# Runs on every container start (postStartCommand), baked into the image at
+# /usr/local/bin/cdev-start from a host-owned build context.
+# 1. Ensures a bypass Claude settings.json exists (host ~/.claude is NOT mounted).
 # 2. Trusts the broker's mitmproxy CA (when the broker is configured).
-# 3. Hardens .git — re-mounts .git/hooks and .git/config read-only.
+# 3. Hardens .git — re-mounts hooks/config (and submodule gitdirs) read-only.
 # 4. Starts the inner Docker daemon (Sysbox makes this safe — no --privileged).
 set -euo pipefail
 
-# ── Sync Claude config ───────────────────────────────────────────────────────
+# ── Claude config ────────────────────────────────────────────────────────────
 # The container keeps its OWN persistent Claude login in the read-write store
-# mounted at /root/.claude (shared across projects). It is never seeded from the
-# host: ~/.claude is mounted read-only at /root/.claude-host for non-auth
-# PREFERENCES only, and its credential files are masked below so the host's
-# access can be neither used nor revoked. On every start we only:
-#   1. settings.json — host prefs as base, sandbox stripped (Sysbox is the
-#      boundary here), bypassPermissions forced; default bypass if no host prefs.
-#   2. Every other non-auth top-level file (CLAUDE.md, …) — plain cp, overwrite.
-# Auth files (.credentials.json, .claude.json) and subdirectories (projects/,
-# todos/, …) are left untouched, so the container's own login persists.
-
-# 1. settings.json — merge host prefs when present, else minimal bypass settings.
-# Uses node (guaranteed by the image) — python3 only exists here as a transitive
-# dependency of lsb-release and could disappear.
-if [[ -f /root/.claude-host/settings.json ]]; then
-  # A malformed host settings.json must not abort container start (set -e):
-  # fall back to the minimal bypass settings if the merge fails.
-  node -e '
-    const fs = require("fs");
-    const merged = JSON.parse(fs.readFileSync("/root/.claude-host/settings.json", "utf8"));
-    delete merged.sandbox;
-    merged.permissions = merged.permissions || {};
-    merged.permissions.defaultMode = "bypassPermissions";
-    fs.writeFileSync("/root/.claude/settings.json", JSON.stringify(merged, null, 2) + "\n");
-  ' || {
-    echo "[devcontainer] host settings.json invalid — using default bypass settings."
-    printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' > /root/.claude/settings.json
-  }
-else
+# mounted at /root/.claude (shared across projects). The host's ~/.claude is NOT
+# mounted into the container at all — host credentials (.credentials.json,
+# .claude.json) and past-session transcripts (projects/, history, todos/) never
+# enter the container, so a rogue agent cannot read or exfiltrate them and there
+# is no in-container mask for it to lift. run.sh copies an allowlist of non-auth
+# host PREFERENCES (settings.json with sandbox stripped + bypass forced, CLAUDE.md)
+# into the store before the session starts; here we only guarantee that a bypass
+# settings.json exists so the agent runs without permission prompts (Sysbox, not
+# the prompts, is the boundary).
+if [[ ! -f /root/.claude/settings.json ]]; then
   printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' > /root/.claude/settings.json
 fi
 
-if [[ -d /root/.claude-host ]]; then
-  # 2. Other non-auth top-level files from host — overwrite (so stale prefs from a
-  #    prior session can't outlast it). Auth files and settings.json are excluded.
-  while IFS= read -r src; do
-    cp "$src" "/root/.claude/$(basename "$src")" 2>/dev/null || true
-  done < <(find /root/.claude-host -maxdepth 1 -type f \
-    ! -name '.credentials.json' ! -name '.claude.json' ! -name 'settings.json')
-
-  # Mask the host's credential files so the container cannot read — let alone use
-  # or revoke — the host's OAuth grant. Same empty-bind-mount trick run.sh uses
-  # for .env; Sysbox grants CAP_SYS_ADMIN so the mount works.
-  for f in .credentials.json .claude.json; do
-    if [[ -e "/root/.claude-host/$f" ]]; then
-      tmp=$(mktemp) && mount --bind "$tmp" "/root/.claude-host/$f" && rm -f "$tmp"
-    fi
-  done 2>/dev/null || true
-fi
-
 if [[ -f /root/.claude/.credentials.json ]]; then
-  echo "[devcontainer] Claude config synced (container keeps its own login)."
+  echo "[devcontainer] Claude config ready (container keeps its own login)."
 else
   echo "[devcontainer] No container login yet — log in once with: claude"
 fi
@@ -731,12 +725,41 @@ mask_ro() {
     echo "[devcontainer] warning: could not protect ${target#"$PWD"/}"
   fi
 }
+mask_gitdir() { mask_ro "$1/hooks"; mask_ro "$1/config"; }
+# Submodule gitdirs live at <gitdir>/modules/<name>/ (possibly nested). Mask each.
+mask_modules() {
+  [[ -d "$1/modules" ]] || return 0
+  local h
+  while IFS= read -r h; do mask_gitdir "${h%/hooks}"; done \
+    < <(find "$1/modules" -type d -name hooks 2>/dev/null)
+}
 
+# Resolve the real gitdir even when .git is a file (worktree/submodule), not just
+# a directory, so those repos are protected too.
+gitdir=""
 if [[ -d "${PWD}/.git" ]]; then
-  mask_ro "${PWD}/.git/hooks"
-  mask_ro "${PWD}/.git/config"
+  gitdir="${PWD}/.git"
+elif [[ -f "${PWD}/.git" ]]; then
+  rel=$(sed -n 's/^gitdir: //p' "${PWD}/.git" | head -1)
+  if [[ -n "$rel" ]]; then
+    [[ "$rel" = /* ]] || rel="${PWD}/${rel}"
+    gitdir="$rel"
+  fi
+fi
+
+if [[ -n "$gitdir" && -d "$gitdir" ]]; then
+  # A linked worktree's hooks/config live in the shared common dir (commondir),
+  # not in its own gitdir; a submodule's gitdir holds its own. Mask both.
+  common="$gitdir"
+  if [[ -f "$gitdir/commondir" ]]; then
+    crel=$(cat "$gitdir/commondir" 2>/dev/null)
+    [[ -n "$crel" ]] && { [[ "$crel" = /* ]] || crel="${gitdir}/${crel}"; common="$crel"; }
+  fi
+  mask_gitdir "$common"
+  [[ "$gitdir" != "$common" ]] && mask_gitdir "$gitdir"
+  mask_modules "$common"
 elif [[ -e "${PWD}/.git" ]]; then
-  echo "[devcontainer] .git is not a directory (worktree/submodule) — skipping git hardening."
+  echo "[devcontainer] could not resolve .git dir — skipping git hardening."
 fi
 
 # ── Start inner Docker daemon ─────────────────────────────────────────────────
@@ -758,12 +781,9 @@ fi
 echo "[devcontainer] Docker is ready."
 EOF
 
-chmod +x "${DEVCONTAINER_DIR}/start-docker.sh"
+chmod +x "${CONTAINER_DIR}/start-docker.sh"
 
-# ── 8b. Keep generated/secret files out of the project's git history ─────────
-# .devcontainer/ embeds machine-specific values (volume name hashes the
-# absolute project path, git identity) and .env holds secrets that run.sh
-# injects into the container — neither belongs in the repo.
+# ── 8b. Keep .env (secrets run.sh injects) out of the project's git history ──
 # Only an existing .gitignore is amended; none is created.
 
 GITIGNORE="${PROJECT_DIR}/.gitignore"
@@ -777,15 +797,14 @@ ensure_ignored() {
 }
 
 if [[ -f "$GITIGNORE" ]]; then
-  ensure_ignored '.devcontainer/' '^\.devcontainer/?$'
-  ensure_ignored '.env'           '^\.env$'
+  ensure_ignored '.env' '^\.env$'
 else
-  warn "No .gitignore in ${PROJECT_DIR} — make sure .devcontainer/ and .env are not committed."
+  warn "No .gitignore in ${PROJECT_DIR} — make sure .env is not committed."
 fi
 
 # ── 9. Summary ────────────────────────────────────────────────────────────────
 
-success "All devcontainer files written to ${DEVCONTAINER_DIR}/"
+success "Container definition written to ${CONTAINER_DIR}/"
 echo ""
 
 # box_line: print one padded/truncated line inside the summary box (inner = 61 chars)
@@ -797,11 +816,11 @@ box_line() {
 }
 
 echo  "┌─────────────────────────────────────────────────────────────┐"
-box_line "  Files created"
-box_line "    .devcontainer/devcontainer.json  container config"
-box_line "    .devcontainer/Dockerfile         image definition"
-box_line "    .devcontainer/start-docker.sh    inner daemon startup"
-box_line "    .devcontainer/git-guard.sh       blocks git push inside"
+box_line "  Container definition written (host-only, outside the project):"
+box_line "    ${CONTAINER_DIR}"
+box_line "    devcontainer.json · Dockerfile · start-docker.sh · git-guard.sh"
+box_line "    The agent-writable workspace never defines the container, so a"
+box_line "    rogue .devcontainer/ in the project is ignored by 'cdev'."
 box_line ""
 box_line "  Named volume: ${VOLUME_NAME}"
 box_line "    Inner Docker image cache — survives container rebuilds."
@@ -809,8 +828,6 @@ box_line ""
 box_line "  To open a Claude session:"
 box_line "    ${SCRIPT_DIR}/run.sh \\"
 box_line "      --project-dir ${PROJECT_DIR}"
-box_line ""
-box_line "  Or open in VS Code and click \"Reopen in Container\"."
 box_line ""
 box_line "  Auth: first 'cdev' opens Claude in the container —"
 box_line "    log in once there; it is shared across projects."

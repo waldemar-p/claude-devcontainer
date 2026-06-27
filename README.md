@@ -8,18 +8,18 @@ Inside the container, Claude runs with all permission prompts bypassed, as conta
 
 | File | Role |
 |------|------|
-| `setup.sh` | One-time: installs Sysbox on the host (once per machine) and writes `.devcontainer/` files into a project (once per project) |
+| `setup.sh` | One-time: installs Sysbox on the host (once per machine) and writes the container definition into a host-only store (once per project) |
 | `run.sh` | Daily driver: starts the container, runs the secret broker, injects `.env`, opens Claude Code or a shell |
 | `aliases.sh` | Shell shortcuts (`cdev`, `cdev-setup`, …) |
 | `broker/` | Local secret broker: `wizard.mjs` (interactive per-var setup), `import.mjs` (headless conversion), `lib.mjs` (shared logic), `recipes.json` (provider routing), `mitm-inject.py` (HTTPS injection addon), `render.mjs` (runtime config) — see [Brokered secrets](#brokered-secrets-advanced) |
 
-`setup.sh` generates these files in the target project's `.devcontainer/`:
+`setup.sh` generates these files into a **host-only store** (`~/.config/claude-devcontainer/<project>-<hash>/container/`), *outside* the agent-writable project tree. `run.sh` launches every container with `--override-config` pointing at this copy, so a rogue `.devcontainer/` placed in the workspace is ignored:
 
 | File | Role |
 |------|------|
 | `devcontainer.json` | Container config: Sysbox runtime, mounts, published ports, git identity |
 | `Dockerfile` | Ubuntu 24.04 + Docker CE + Node.js + Claude Code + dev tools (ripgrep, jq, less) |
-| `start-docker.sh` | Runs on every container start: syncs Claude config from the host, starts the inner Docker daemon |
+| `start-docker.sh` | Baked into the image as `/usr/local/bin/cdev-start`; runs on every container start: trusts the broker CA, hardens `.git`, starts the inner Docker daemon |
 | `git-guard.sh` | Installed as `/usr/local/bin/git` in the image — blocks `git push` (see below) |
 
 ## Prerequisites
@@ -104,7 +104,7 @@ Two things to know:
 | Command | Description |
 |---------|-------------|
 | `cdev` | Open Claude Code in the current project |
-| `cdev-setup` | Write `.devcontainer/` files into the current project |
+| `cdev-setup` | Write the current project's container definition (into the host-only store) |
 | `cdev-shell` | Open a bash session inside the container |
 | `cdev-rebuild` | Rebuild the container image, then open Claude |
 | `cdev-stop` | Stop the current project's container |
@@ -139,14 +139,15 @@ All commands accept the flags of the underlying scripts.
 | `--port PORT` | Publish one extra container port on top of the [standard set](#accessing-your-dev-server) (host = port + 10000) |
 | `--node-version N` | Node.js major version (default: auto-detected from host) |
 | `--sysbox-version X.Y.Z` | Sysbox CE version (default: pinned, checksum-verified) |
-| `--force` | Overwrite existing `.devcontainer/` without prompting |
-| `--files-only` | Only write `.devcontainer/` files; skip Sysbox install and Docker checks (used by `test.sh`) |
+| `--allow-unverified-sysbox` | Permit installing a `--sysbox-version` with no repo-pinned or upstream checksum (default: refuse) |
+| `--force` | Overwrite an existing container definition without prompting |
+| `--files-only` | Only write the container definition; skip Sysbox install and Docker checks (used by `test.sh`) |
 | `--help` | Show usage |
 
 ## What setup.sh changes in your project
 
-- Writes the four files into `.devcontainer/` (prompts before overwriting an existing one unless `--force`).
-- **Amends `.gitignore`** (only if one exists): adds `.devcontainer/` and `.env` unless already present. The generated config embeds machine-specific values (the volume name hashes the absolute project path, plus your git identity), and `.env` holds secrets — neither belongs in the repo.
+- Writes the four files into the host-only store (`~/.config/claude-devcontainer/<project>-<hash>/container/`), outside the project tree — the agent-writable workspace never defines the container (prompts before overwriting an existing one unless `--force`).
+- **Amends `.gitignore`** (only if one exists): adds `.env` unless already present, since `.env` holds secrets `run.sh` injects into the container.
 - **Captures your git identity** (`user.name` / `user.email`, project-local config wins over global) into the container's environment so commits made inside the container are attributed correctly.
 
 ## Secrets / .env files
@@ -255,7 +256,7 @@ Same caveat as the push guard: container root holds `CAP_SYS_ADMIN` and could `u
 ## Session isolation
 
 - The container has its **own persistent Claude login** — a separate OAuth grant stored in `~/.config/claude-devcontainer/claude-home` (shared across all your projects), mounted read-write at `/root/.claude`. You log in **once** inside the container with `claude`; it persists across sessions.
-- The host's `~/.claude` is mounted **read-only** and used **only** for non-auth preferences (`settings.json`, global `CLAUDE.md`). Its credential files (`.credentials.json`, `.claude.json`) are masked inside the container, so the host's grant can be neither read, used, nor revoked — the host's Claude access is never touched.
+- The host's `~/.claude` is **never mounted** into the container. Before each session `run.sh` copies only an allowlist of non-auth preferences (`settings.json` with sandbox stripped and `bypassPermissions` forced, global `CLAUDE.md`) into the container's store. Host credentials (`.credentials.json`, `.claude.json`) and past-session transcripts (`projects/`, history, `todos/`) never enter the container, so the host's grant can be neither read, used, nor revoked.
 - Because the container's grant is independent, its token refresh and logout never affect the host. There is no logout on session exit; the container's login persists.
 - To revoke the container's login (all devcontainers at once), run `cdev-logout`.
 
@@ -282,13 +283,13 @@ Each project gets a dedicated Docker volume for its inner image cache, named `<p
 Runs entirely on the host — needs only bash, git and node (shellcheck is used if installed); no Docker, Sysbox, sudo or network. It tests the real shipped code, not copies: `setup.sh` runs in `--files-only` mode against throwaway projects, and the generated `git-guard.sh` / `start-docker.sh` are exercised directly. Covered:
 
 - syntax + shellcheck for all scripts
-- generated `devcontainer.json` validity (Sysbox runtime, read-only `.claude` mount, published ports incl. loopback `+10000` mapping, git identity incl. JSON escaping)
-- `.gitignore` amendment (append, idempotency, trailing-newline repair, no file created when absent)
+- generated `devcontainer.json` validity (Sysbox runtime, writable container-login store mount, baked-in `cdev-start` postStart, published ports incl. loopback `+10000` mapping, git identity incl. JSON escaping)
+- `.gitignore` amendment (`.env` appended, idempotency, trailing-newline repair, existing file required)
 - input validation (unsafe project names, bad port/Node version)
 - **git-guard: `push` blocked in every form — including `git push --no-verify` — while `commit -m push`, `stash push`, `log --grep push` etc. pass through**
 - `.env` parser round-trip (spaces, quotes, `$`, backslashes, empty values, malformed lines)
-- container-start config sync (container's own login preserved, host auth never copied in, memory dirs preserved, settings merge: `sandbox` stripped, `bypassPermissions` forced, host prefs kept)
-- git hardening: `.git/hooks` and `.git/config` masked read-only when present, skipped when `.git` is absent or a worktree file, idempotent on restart; `core.hooksPath` disabled in the image
+- `run.sh` preferences sync (allowlist copied to the host-only store; settings merge strips `sandbox`, forces `bypassPermissions`, keeps host prefs) and container start (bypass `settings.json` guaranteed; container's own login and memory dirs preserved)
+- git hardening: masks `.git/hooks` and `.git/config` read-only, resolves and masks worktree/submodule gitdirs, idempotent on restart; `core.hooksPath` disabled in the image
 - broker import: secret classification + recipe matching, manifest generation, host-only `0600` store, in-place `.env` rewrite (placeholders + relay host, real values gone from the tree), unrouted-secret reporting
 - broker injection: mitmproxy addon injects for allowlisted hosts only, renders Bearer/Basic/raw header templates, and **never** attaches a secret to a non-allowlisted host (exfil negative test); `render.mjs` emits the postfix relay env-file with the real upstream creds
 
@@ -296,8 +297,9 @@ Runs entirely on the host — needs only bash, git and node (shellcheck is used 
 
 What keeps the host safe:
 
-- The container runs under `sysbox-runc` (user-namespaced, no `--privileged`); container root maps to an unprivileged host user.
-- The container authenticates with its **own** Claude login (a separate OAuth grant in a host-side store), never the host's. `~/.claude` is mounted read-only for preferences only, and its credential files are masked — so host credentials never enter the container and the host's access is never used or revoked.
+- The container runs under `sysbox-runc` (user-namespaced, no `--privileged`); container root maps to an unprivileged host user. `run.sh` verifies the started container's runtime is actually `sysbox-runc` and hard-stops the session otherwise.
+- The container is launched from a **host-only definition** (`--override-config`), not the project's `.devcontainer/`, so an agent rewriting an in-workspace `.devcontainer/` cannot alter how its own container is built or run.
+- The container authenticates with its **own** Claude login (a separate OAuth grant in a host-side store), never the host's. The host's `~/.claude` is never mounted; only an allowlist of non-auth preferences is copied in, so host credentials never enter the container and the host's access is never used or revoked.
 - `.env` secrets are injected per session via stdin (not visible in host `ps`), masked as a file, and live only in the session's process environment.
 - No push credentials (SSH keys, credential helpers, `.git-credentials`) ever enter the container; `git push` is additionally blocked by a wrapper.
 - `.git/hooks` and `.git/config` are re-mounted read-only on container start, so the container can't plant hooks/config that the host later executes.
