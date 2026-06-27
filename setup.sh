@@ -325,18 +325,18 @@ install_sysbox_rpm() {
 
 install_sysbox_arch() {
   warn "Arch Linux: Sysbox is NOT officially supported by Nestybox."
-  warn "Installing via the community AUR package 'sysbox-bin'."
+  warn "Installing via the community AUR package 'sysbox-ce-bin'."
   # Building an AUR package runs its PKGBUILD as code. Only skip the review
   # prompt under --force; otherwise let the helper show the PKGBUILD first.
   local confirm=()
   [[ "$FORCE" == true ]] && confirm=(--noconfirm)
   if command -v yay >/dev/null 2>&1; then
-    yay -S "${confirm[@]}" sysbox-bin
+    yay -S "${confirm[@]}" sysbox-ce-bin
   elif command -v paru >/dev/null 2>&1; then
-    paru -S "${confirm[@]}" sysbox-bin
+    paru -S "${confirm[@]}" sysbox-ce-bin
   else
     err "No AUR helper found (tried yay, paru). Install one first.
-AUR page: https://aur.archlinux.org/packages/sysbox-bin"
+AUR page: https://aur.archlinux.org/packages/sysbox-ce-bin"
   fi
 }
 
