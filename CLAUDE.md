@@ -1,10 +1,14 @@
 # claude-devcontainer — operating guide
 
 This repo is tooling that runs **isolated Claude Code sessions** inside a
-[Sysbox](https://github.com/nestybox/sysbox) devcontainer. `setup.sh` installs Sysbox and
-writes the container definition into a host-only store (outside the project tree); `run.sh`
-(aliased `cdev`) launches the container from that definition (`--override-config`) and opens
-a session. See `README.md` for the full user-facing docs.
+[Sysbox](https://github.com/nestybox/sysbox) devcontainer. `install.sh` bootstraps the tool
+onto a new machine (clone + shell alias wiring); `setup.sh` installs Sysbox and writes the
+container definition into a host-only store (outside the project tree); `run.sh` (aliased
+`cdev`) launches the container from that definition (`--override-config`) and opens a session.
+See `README.md` for the full user-facing docs.
+
+`install.sh` defaults to HTTPS clone; pass `--ssh` for SSH or `--url=<url>` for a custom
+repo URL.
 
 ## Forwarded ports
 

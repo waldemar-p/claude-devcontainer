@@ -7,6 +7,12 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/waldemar-p/claude-devcontainer.git"
+for arg in "$@"; do
+  case "$arg" in
+    --ssh)    REPO_URL="git@github.com:waldemar-p/claude-devcontainer.git" ;;
+    --url=*)  REPO_URL="${arg#--url=}" ;;
+  esac
+done
 INSTALL_DIR="${HOME}/.local/share/claude-devcontainer"
 SOURCE_LINE="source ${INSTALL_DIR}/aliases.sh"
 

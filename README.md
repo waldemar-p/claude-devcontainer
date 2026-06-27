@@ -131,6 +131,13 @@ All commands accept the flags of the underlying scripts.
 | `--no-broker-prompt` | Don't auto-launch the secret wizard for unhandled `.env` vars |
 | `--help` | Show usage |
 
+### install.sh flags
+
+| Flag | Description |
+|------|-------------|
+| `--ssh` | Clone via SSH (`git@github.com:…`) instead of HTTPS |
+| `--url=URL` | Clone from a custom repository URL |
+
 ### setup.sh flags
 
 | Flag | Description |
