@@ -366,7 +366,10 @@ checkf "idempotent: skips already read-only mounts" test -s "$TMP/mlog4"
 check "Dockerfile sets core.hooksPath to a disabled dir" \
   grep -q 'core.hooksPath /etc/git-hooks-disabled' "$DC/Dockerfile"
 
-# ── 9. broker: .env → brokered secrets (import.mjs) ──────────────────────────
+# ── 9. broker: .env → brokered secrets (wizard.mjs, headless) ────────────────
+# Piping /dev/null makes every prompt take its default (SMTP→broker,
+# recipe-match→broker, secret-no-recipe→skip, plain→plain), so the interactive
+# wizard doubles as the headless converter.
 section "broker import (.env conversion)"
 
 BP="$TMP/brokerproj"; BS="$TMP/brokerstore"; mkdir -p "$BP" "$BS"
@@ -382,8 +385,8 @@ STRIPE_SECRET_KEY=sk_test_51AbcDEFreal0000
 OPENAI_API_KEY=sk-realopenaikey0000
 SOME_API_TOKEN=eyJ0longrandomtokenvalue1234567890
 ENV
-check "import.mjs runs" \
-  node broker/import.mjs --env "$BP/.env" --store-dir "$BS" --project demo --recipes broker/recipes.json
+check "wizard.mjs runs headless" \
+  node broker/wizard.mjs --env "$BP/.env" --store-dir "$BS" --project demo --recipes broker/recipes.json </dev/null
 
 check "secrets.env is 0600" test "$(stat -c '%a' "$BS/secrets.env")" = "600"
 check "store has real SMTP password"   grep -qx 'MAIL_PASSWORD=super-secret-mail-pw' "$BS/secrets.env"
@@ -420,7 +423,7 @@ section "broker re-import (merge, not clobber)"
 # must merge into the existing store, keeping the previously brokered values.
 printf '\nSENDGRID_API_KEY=SG.realsendgridkey000000\n' >> "$BP/.env"
 check "re-import runs on the rewritten .env" \
-  node broker/import.mjs --env "$BP/.env" --store-dir "$BS" --project demo --recipes broker/recipes.json
+  node broker/wizard.mjs --env "$BP/.env" --store-dir "$BS" --project demo --recipes broker/recipes.json </dev/null
 
 check "merge keeps real SMTP password"  grep -qx 'MAIL_PASSWORD=super-secret-mail-pw' "$BS/secrets.env"
 check "merge keeps real Stripe key"     grep -qx 'STRIPE_SECRET_KEY=sk_test_51AbcDEFreal0000' "$BS/secrets.env"
@@ -436,11 +439,11 @@ check "merge preserves the SMTP group + adds the new HTTP rule" node -e '
 check "re-import re-brokers the new secret in .env" \
   grep -qx 'SENDGRID_API_KEY=brokered_sendgrid_placeholder' "$BP/.env"
 
-# --check is a dry run: reports PENDING and writes nothing
+# --detect is a dry run: reports how many vars are still unhandled and writes nothing
 BEFORE=$(cat "$BP/.env")
-CHECK_OUT=$(node broker/import.mjs --env "$BP/.env" --store-dir "$BS" --project demo --recipes broker/recipes.json --check)
-check "--check reports the unrouted secret as PENDING" grep -qx 'PENDING=1' <<<"$CHECK_OUT"
-check "--check writes nothing to .env" test "$BEFORE" = "$(cat "$BP/.env")"
+CHECK_OUT=$(node broker/wizard.mjs --env "$BP/.env" --store-dir "$BS" --project demo --recipes broker/recipes.json --detect)
+check "--detect reports the unrouted secret as UNHANDLED" grep -qx 'UNHANDLED=1' <<<"$CHECK_OUT"
+check "--detect writes nothing to .env" test "$BEFORE" = "$(cat "$BP/.env")"
 
 # ── 9b. broker: runtime render (postfix env + transport flags) ───────────────
 section "broker render (runtime config)"

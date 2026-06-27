@@ -1,8 +1,7 @@
-// lib.mjs — shared helpers for the secret broker (import.mjs + wizard.mjs).
+// lib.mjs — shared helpers for the secret broker (wizard.mjs + render.mjs).
 //
 // Pure parsing/classification plus the brokering "state" mutations and the file
-// writers, so import.mjs (headless) and wizard.mjs (interactive) stay in sync
-// instead of duplicating the round-trip and merge logic.
+// writers, kept here so the round-trip and merge logic live in one place.
 
 import { readFileSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
 import { dirname, resolve } from "node:path";

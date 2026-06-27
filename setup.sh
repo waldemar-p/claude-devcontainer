@@ -446,15 +446,10 @@ mkdir -p "$CONTAINER_DIR"
 # Captured at setup time from the project (falls back to global config) and
 # passed as env vars — git reads GIT_AUTHOR_*/GIT_COMMITTER_* directly.
 
-# Escape for a JSON string literal: backslash, double-quote, then control
-# characters (newline/tab/CR) that would otherwise produce invalid JSON.
+# Escape for a JSON string literal: backslash, then double-quote.
 json_escape() {
   local s="${1//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  s="${s//$'\t'/\\t}"
-  s="${s//$'\r'/\\r}"
-  s="${s//$'\n'/\\n}"
-  printf '%s' "$s"
+  printf '%s' "${s//\"/\\\"}"
 }
 
 GIT_NAME=$(git -C "$PROJECT_DIR" config --get user.name 2>/dev/null || true)
@@ -804,32 +799,16 @@ fi
 
 # ── 9. Summary ────────────────────────────────────────────────────────────────
 
-success "Container definition written to ${CONTAINER_DIR}/"
+success "Container definition written (host-only, outside the project):"
+info "  ${CONTAINER_DIR}"
+info "  devcontainer.json · Dockerfile · start-docker.sh · git-guard.sh"
+info "  The agent-writable workspace never defines the container, so a rogue"
+info "  .devcontainer/ in the project is ignored by 'cdev'."
 echo ""
-
-# box_line: print one padded/truncated line inside the summary box (inner = 61 chars)
-box_line() {
-  local s="$1" inner=61
-  local len=${#s}
-  if (( len > inner )); then s="${s:0:$((inner - 3))}..."; len=$inner; fi
-  printf "│%s%*s│\n" "$s" $((inner - len)) ""
-}
-
-echo  "┌─────────────────────────────────────────────────────────────┐"
-box_line "  Container definition written (host-only, outside the project):"
-box_line "    ${CONTAINER_DIR}"
-box_line "    devcontainer.json · Dockerfile · start-docker.sh · git-guard.sh"
-box_line "    The agent-writable workspace never defines the container, so a"
-box_line "    rogue .devcontainer/ in the project is ignored by 'cdev'."
-box_line ""
-box_line "  Named volume: ${VOLUME_NAME}"
-box_line "    Inner Docker image cache — survives container rebuilds."
-box_line ""
-box_line "  To open a Claude session:"
-box_line "    ${SCRIPT_DIR}/run.sh \\"
-box_line "      --project-dir ${PROJECT_DIR}"
-box_line ""
-box_line "  Auth: first 'cdev' opens Claude in the container —"
-box_line "    log in once there; it is shared across projects."
-box_line "    The host's own Claude login is never used."
-echo  "└─────────────────────────────────────────────────────────────┘"
+info "Named volume: ${VOLUME_NAME} (inner Docker image cache — survives rebuilds)."
+echo ""
+info "To open a Claude session:"
+info "  ${SCRIPT_DIR}/run.sh --project-dir ${PROJECT_DIR}"
+echo ""
+info "Auth: first 'cdev' opens Claude in the container — log in once there; it is"
+info "  shared across projects. The host's own Claude login is never used."

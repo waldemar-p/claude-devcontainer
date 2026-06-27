@@ -54,9 +54,9 @@ value out of the agent container entirely — it lives only on the host and is i
 sibling containers (mitmproxy for HTTPS header injection on allowlisted hosts; postfix for
 SMTP). Key facts when working on broker code (`broker/`):
 
-- **`broker/lib.mjs`** holds the shared logic (parse/classify/merge/recipes/writers). Both
-  `import.mjs` (headless) and `wizard.mjs` (interactive) build on it — change shared behavior
-  there, not in one copy.
+- **`broker/lib.mjs`** holds the shared logic (parse/classify/merge/recipes/writers).
+  `wizard.mjs` (the sole front-end; runs headless when fed `/dev/null`) and `render.mjs`
+  build on it — change shared behavior there.
 - **`wizard.mjs`** is the user entry point (`cdev-broker`, and auto-launched by `cdev` when
   `.env` has unhandled vars). It walks every var; per-var choice is broker / create-recipe /
   plain / skip. Decisions persist in `<store>/broker.decisions.json`; a var is "handled" when

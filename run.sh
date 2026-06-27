@@ -17,8 +17,6 @@
 #   ./run.sh --help                       # show this message
 set -euo pipefail
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-
 # ── Pinned CLI version ────────────────────────────────────────────────────────
 # Bump after testing: npm info @devcontainers/cli version
 DEVCONTAINER_CLI_VERSION="0.75.0"
