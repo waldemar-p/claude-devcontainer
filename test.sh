@@ -264,6 +264,25 @@ check "fallback settings written when host settings.json is invalid" node -e '
   if (s.permissions.defaultMode !== "bypassPermissions") process.exit(1);
 ' "$STORE/settings.json"
 
+# Regression: the container writes into the store as (mapped) root, leaving these
+# prefs files owned by root / unwritable in place. sync must still replace them by
+# renaming a temp over the target (needs dir write, not file write). Simulate the
+# unwritable-in-place file with mode 0444 — root would bypass it, so skip there.
+if [[ $EUID -ne 0 ]]; then
+  cat > "$HOSTC/settings.json" <<'JSON'
+{"model":"opus","permissions":{"defaultMode":"plan"}}
+JSON
+  echo 'fresh memo' > "$HOSTC/CLAUDE.md"
+  printf 'stale\n' > "$STORE/settings.json"; chmod 0444 "$STORE/settings.json"
+  printf 'stale\n' > "$STORE/CLAUDE.md";     chmod 0444 "$STORE/CLAUDE.md"
+  check "sync replaces read-only store files (rename, not in-place write)" \
+    run_sync "$HOSTC" "$STORE"
+  check "read-only settings.json was refreshed" \
+    grep -q bypassPermissions "$STORE/settings.json"
+  check "read-only CLAUDE.md was refreshed" \
+    grep -q 'fresh memo' "$STORE/CLAUDE.md"
+fi
+
 # ── 7a. start-docker.sh Claude config (only guarantees a bypass settings.json) ─
 # On start the script ensures a bypass settings.json exists when none does, and
 # never clobbers the container's own store files.

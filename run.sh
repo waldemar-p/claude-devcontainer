@@ -402,8 +402,12 @@ HOST_CLAUDE="${HOME}/.claude"
 CLAUDE_HOME_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/claude-home"
 sync_claude_prefs() {
   mkdir -p "$CLAUDE_HOME_STORE"
-  if [[ -f "${HOST_CLAUDE}/settings.json" ]] && command -v node >/dev/null 2>&1; then
-    node -e '
+  local settings="${CLAUDE_HOME_STORE}/settings.json"
+  # The container rewrites these as (mapped) root, so they return host-root-owned
+  # and unwritable in place. Write a temp then rename over the target: rename
+  # needs write on the dir (we own it), not on the root-owned file it replaces.
+  if [[ -f "${HOST_CLAUDE}/settings.json" ]] && command -v node >/dev/null 2>&1 \
+     && node -e '
       const fs = require("fs");
       const [src, dst] = process.argv.slice(1);
       const bypass = { permissions: { defaultMode: "bypassPermissions" } };
@@ -412,17 +416,20 @@ sync_claude_prefs() {
         delete m.sandbox;
         m.permissions = m.permissions || {};
         m.permissions.defaultMode = "bypassPermissions";
-        fs.writeFileSync(dst, JSON.stringify(m, null, 2) + "\n");
+        fs.writeFileSync(dst + ".tmp", JSON.stringify(m, null, 2) + "\n");
       } catch {
-        fs.writeFileSync(dst, JSON.stringify(bypass, null, 2) + "\n");
+        fs.writeFileSync(dst + ".tmp", JSON.stringify(bypass, null, 2) + "\n");
       }
-    ' "${HOST_CLAUDE}/settings.json" "${CLAUDE_HOME_STORE}/settings.json" \
-      || printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' > "${CLAUDE_HOME_STORE}/settings.json"
+      fs.renameSync(dst + ".tmp", dst);
+    ' "${HOST_CLAUDE}/settings.json" "$settings"; then
+    :
   else
-    printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' > "${CLAUDE_HOME_STORE}/settings.json"
+    printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' > "${settings}.tmp" \
+      && mv -f "${settings}.tmp" "$settings"
   fi
   if [[ -f "${HOST_CLAUDE}/CLAUDE.md" ]]; then
-    cp "${HOST_CLAUDE}/CLAUDE.md" "${CLAUDE_HOME_STORE}/CLAUDE.md" 2>/dev/null || true
+    cp "${HOST_CLAUDE}/CLAUDE.md" "${CLAUDE_HOME_STORE}/CLAUDE.md.tmp" 2>/dev/null \
+      && mv -f "${CLAUDE_HOME_STORE}/CLAUDE.md.tmp" "${CLAUDE_HOME_STORE}/CLAUDE.md"
   fi
 }
 
@@ -527,6 +534,17 @@ Run setup.sh first:  ${SCRIPT_DIR}/setup.sh --project-dir $PROJECT_DIR"
 # workspace copy. --override-config takes precedence over any .devcontainer/ in
 # the project, so an injected initializeCommand / runArgs / mounts cannot run.
 DC_OVERRIDE=(--override-config "$CONTAINER_CFG")
+
+if command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet sysbox; then
+  warn "Sysbox is not running."
+  if [[ -t 0 ]]; then
+    read -rp "[run] Start it now? (sudo systemctl start sysbox) [Y/n] " _ans
+    [[ "${_ans,,}" == "n" ]] || sudo systemctl start sysbox \
+      || err "Failed to start Sysbox. Run manually: sudo systemctl start sysbox"
+  else
+    err "Sysbox is not running. Start it: sudo systemctl start sysbox"
+  fi
+fi
 
 docker info 2>/dev/null | grep -q "sysbox-runc" \
   || err "Sysbox is not registered with Docker.
