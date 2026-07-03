@@ -89,6 +89,26 @@ check "devcontainer.json mounts broker CA dir" \
 check "start-docker.sh trusts broker CA when present" \
   grep -q 'cdev-ca/mitmproxy-ca-cert.pem' "$DC/start-docker.sh"
 
+# ── 2c. Container DNS pinning ────────────────────────────────────────────────
+# A saved dns.conf is baked into runArgs as --dns; IPv6/link-local/loopback are
+# dropped so the container never inherits a poisoned host resolv.conf.
+section "container DNS pinning"
+
+DNS_CONF="$XDG_CONFIG_HOME/claude-devcontainer/dns.conf"
+mkdir -p "$(dirname "$DNS_CONF")"
+printf '10.9.8.7\nfe80::1%%2\n127.0.0.53\n10.9.8.6\n' > "$DNS_CONF"
+./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+check "saved IPv4 nameservers baked into runArgs, IPv6/loopback dropped" node -e '
+  const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  const assert = (cond, msg) => { if (!cond) { console.error(msg); process.exit(1); } };
+  assert(c.runArgs.includes("--runtime=sysbox-runc"), "sysbox runtime clobbered by DNS args");
+  assert(c.runArgs.includes("--dns=10.9.8.7"), "first IPv4 nameserver not pinned");
+  assert(c.runArgs.includes("--dns=10.9.8.6"), "second IPv4 nameserver not pinned");
+  assert(!c.runArgs.some(a => a.includes(":")), "IPv6 / link-local nameserver leaked into --dns");
+  assert(!c.runArgs.includes("--dns=127.0.0.53"), "loopback (systemd stub) leaked into --dns");
+' "$DC/devcontainer.json"
+rm -f "$DNS_CONF"
+
 # ── 2b. Build-dependency pinning (reproducible images) ───────────────────────
 section "build dependency pinning"
 

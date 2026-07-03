@@ -74,6 +74,32 @@ if [[ ! -f "${HOME}/.zshrc" && ! -f "${HOME}/.bashrc" ]]; then
   any_added=true
 fi
 
+# ── Container DNS default ─────────────────────────────────────────────────────
+# Containers otherwise inherit the host resolv.conf, which can gain an IPv6
+# link-local nameserver (fe80::…%N, e.g. from a router advertisement) that is
+# invalid inside the container netns and breaks DNS. Pin the host's IPv4
+# nameservers instead. setup.sh bakes this into each project; edit or delete the
+# file to change it. Loopback (systemd stub) and IPv6 entries are dropped.
+DNS_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/dns.conf"
+_dns_src=/etc/resolv.conf
+[[ -r /run/systemd/resolve/resolv.conf ]] && _dns_src=/run/systemd/resolve/resolv.conf
+DETECTED_DNS=$(awk '/^[[:space:]]*nameserver/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 !~ /^127\./ {print $2}' "$_dns_src" 2>/dev/null || true)
+
+if [[ -f "$DNS_CONF" ]]; then
+  success "Container DNS default already set: $(tr '\n' ' ' < "$DNS_CONF")($DNS_CONF)"
+elif [[ -z "$DETECTED_DNS" ]]; then
+  info "No IPv4 DNS server detected on host; containers will use Docker defaults."
+else
+  info "Detected host IPv4 DNS server(s): $(printf '%s' "$DETECTED_DNS" | tr '\n' ' ')"
+  ans="y"
+  [[ -t 0 ]] && { read -rp "[install] Pin these as the container DNS default? [Y/n] " ans || ans="y"; }
+  if [[ "${ans,,}" != n* ]]; then
+    mkdir -p "$(dirname "$DNS_CONF")"
+    printf '%s\n' "$DETECTED_DNS" > "$DNS_CONF"
+    success "Saved container DNS default → $DNS_CONF"
+  fi
+fi
+
 # ── Done ──────────────────────────────────────────────────────────────────────
 
 echo ""

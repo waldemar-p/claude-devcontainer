@@ -35,6 +35,18 @@ Key facts when touching this:
 - Servers must bind `0.0.0.0`, not `127.0.0.1`, to be reachable through the publish (e.g.
   `vite --host`, `next dev -H 0.0.0.0`, `python3 -m http.server --bind 0.0.0.0`).
 
+## Container DNS
+
+`setup.sh` pins the host's **IPv4** nameservers into the generated `devcontainer.json`
+`runArgs` as `--dns=<ip>`. Without this the container inherits the host `resolv.conf`
+verbatim, and an IPv6 link-local nameserver there (`fe80::…%N`, e.g. from a router
+advertisement) is invalid inside the container netns and kills DNS (symptom: Claude
+"ECONNREFUSED api.anthropic.com", `curl` "could not resolve host"). Source order: the
+default saved by `install.sh` at `<config>/claude-devcontainer/dns.conf`, else the live
+host resolver (`/run/systemd/resolve/resolv.conf` if present, else `/etc/resolv.conf`).
+IPv6, link-local, and loopback (`127.x`, the systemd stub) entries are always dropped. The
+value is baked at setup time — re-run `setup.sh` if the host's IPv4 nameservers change.
+
 ## Security invariants — do not weaken these
 
 - **Sysbox is the boundary, not Claude's prompts.** The agent runs as container root with all

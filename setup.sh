@@ -495,6 +495,27 @@ APP_PORTS_JSON=$(printf '%s\n' "${_app_ports[@]}" | sort -un \
   | while read -r p; do printf '    "127.0.0.1::%d",\n' "$p"; done)
 APP_PORTS_JSON=${APP_PORTS_JSON%,}   # drop trailing comma from the last entry
 
+# Pin the host's IPv4 nameservers as container DNS. Docker otherwise copies the
+# host resolv.conf verbatim; when the host picks up an IPv6 link-local nameserver
+# (fe80::…%N, e.g. from a router advertisement) that entry is invalid inside the
+# container netns and breaks DNS entirely. Source order: the default saved by
+# install.sh, else the live host resolver. IPv6/link-local/loopback are dropped.
+_dns_conf="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/dns.conf"
+_dns_servers() {
+  if [[ -r "$_dns_conf" ]]; then
+    awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $1 !~ /^127\./ {print $1}' "$_dns_conf"
+  else
+    local f=/etc/resolv.conf
+    [[ -r /run/systemd/resolve/resolv.conf ]] && f=/run/systemd/resolve/resolv.conf
+    awk '/^[[:space:]]*nameserver/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 !~ /^127\./ {print $2}' "$f"
+  fi
+}
+DNS_RUNARGS_JSON=""
+while IFS= read -r _ip; do
+  [[ -n "$_ip" ]] || continue
+  DNS_RUNARGS_JSON+=$(printf ',\n    "--dns=%s"' "$_ip")
+done < <(_dns_servers)
+
 cat > "${CONTAINER_DIR}/devcontainer.json" <<EOF
 {
 ${GIT_ENV_JSON}
@@ -508,7 +529,7 @@ ${GIT_ENV_JSON}
     }
   },
   "runArgs": [
-    "--runtime=sysbox-runc"
+    "--runtime=sysbox-runc"${DNS_RUNARGS_JSON}
   ],
   "mounts": [
     "source=${VOLUME_NAME},target=/var/lib/docker,type=volume",
