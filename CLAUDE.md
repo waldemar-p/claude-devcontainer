@@ -5,6 +5,8 @@ This repo is tooling that runs **isolated Claude Code sessions** inside a
 onto a new machine (clone + shell alias wiring); `setup.sh` installs Sysbox and writes the
 container definition into a host-only store (outside the project tree); `run.sh` (aliased
 `cdev`) launches the container from that definition (`--override-config`) and opens a session.
+Before starting, `run.sh` checks that the `sysbox` systemd service is active and, if not,
+prompts to start it (`sudo systemctl start sysbox`) — covers the common post-reboot case.
 See `README.md` for the full user-facing docs.
 
 `install.sh` defaults to HTTPS clone; pass `--ssh` for SSH or `--url=<url>` for a custom

@@ -498,7 +498,8 @@ cat > "${CONTAINER_DIR}/devcontainer.json" <<EOF
 ${GIT_ENV_JSON}
   "name": "${PROJECT_NAME}",
   "build": {
-    "dockerfile": "Dockerfile",
+    "dockerfile": "${CONTAINER_DIR}/Dockerfile",
+    "context": "${CONTAINER_DIR}",
     "args": {
       "NODE_VERSION": "${NODE_VERSION}",
       "CLAUDE_CODE_VERSION": "${CLAUDE_CODE_VERSION}"

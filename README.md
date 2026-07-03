@@ -65,7 +65,7 @@ On the first `cdev` the container image is built (a few minutes) and you log in 
 
 ## Daily usage
 
-- `cdev` opens a Claude session. When it ends, the **container keeps running**, so the next `cdev` is instant. Stop it with `cdev-stop` when you're done for the day.
+- `cdev` opens a Claude session. When it ends, the **container keeps running**, so the next `cdev` is instant. Stop it with `cdev-stop` when you're done for the day. After a system reboot, if Sysbox isn't running `cdev` will prompt to start it (`sudo systemctl start sysbox`).
 - **Edited `.env`?** Exit the session and run `cdev` again — variables are re-read and re-injected on every session start. No container restart or rebuild needed.
 - `cdev-rebuild` rebuilds the image (e.g. to pick up a Claude Code update), then opens a session.
 - `cdev-shell` opens plain bash in the same container for debugging — no Claude, no `.env` masking.
