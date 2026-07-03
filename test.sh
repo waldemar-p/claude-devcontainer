@@ -229,6 +229,23 @@ check "round-trip preserves spaces, \$, backslash, empty" \
 checkf "malformed lines are not exported" grep -q 'not a valid line' "$TMP/staged"
 checkf "invalid names are not exported"   grep -q '9BAD' "$TMP/staged"
 
+# ── 6a. up-progress status line is errexit-safe on a log with no JSON yet ─────
+# The spinner extracts the newest {"text":…} from the up-log each tick. Early in
+# a build the log has none, so grep matches nothing; under pipefail+errexit the
+# assignment would inherit grep's exit 1 and abort run.sh (symptom: cdev exits
+# right after printing the log path, no session). The shipped line guards this.
+section "up-status errexit-safe"
+
+STATUS_LINE=$(grep '_msg=.*grep -o' run.sh | head -1)
+check "status-line extracted from run.sh" test -n "$STATUS_LINE"
+printf 'Step 5/17 : RUN foo\n ---> cached\n' > "$TMP/uplog"   # build output, no {"text":…}
+
+check "status line tolerates a no-match log under errexit" \
+  bash -c 'set -euo pipefail; UP_LOG="'"$TMP/uplog"'"; '"$STATUS_LINE"'; test -z "$_msg"'
+# Prove the guard is load-bearing: the same line without `|| true` must abort.
+checkf "same line without the guard aborts (guard is required)" \
+  bash -c 'set -euo pipefail; UP_LOG="'"$TMP/uplog"'"; '"${STATUS_LINE% || true}"'; echo reached'
+
 # ── 7. run.sh sync_claude_prefs (host prefs allowlist → host-only store) ──────
 # Host ~/.claude is NEVER mounted into the container; run.sh copies an allowlist
 # of non-auth prefs (settings.json merged + CLAUDE.md) into the claude-home store

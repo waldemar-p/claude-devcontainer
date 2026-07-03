@@ -675,7 +675,9 @@ if [[ -t 1 ]]; then
     fi
     # newest human status: devcontainer emits JSON {"text":"…"}; fall back to the
     # raw last line for plain build output. Live proof of what it's actually doing.
-    _msg=$(grep -o '"text":"[^"]*"' "$UP_LOG" 2>/dev/null | tail -1 | sed 's/.*"text":"//;s/"$//')
+    # grep may match nothing early in a build; under pipefail+errexit that would
+    # abort run.sh, so tolerate the empty case.
+    _msg=$(grep -o '"text":"[^"]*"' "$UP_LOG" 2>/dev/null | tail -1 | sed 's/.*"text":"//;s/"$//') || true
     [[ -z "$_msg" ]] && _msg=$(tail -n1 "$UP_LOG" 2>/dev/null)
     _msg=$(printf '%s' "$_msg" | tr -cd '[:print:]' | cut -c1-48)
     printf '\r\e[0;34m[run]\e[0m %s ~%d%% %02d:%02d  %s%s\e[K' \
@@ -690,7 +692,7 @@ if [[ $up_rc -ne 0 ]]; then
   tail -n 40 "$UP_LOG" >&2 2>/dev/null || true
   err "devcontainer up failed — full log: ${UP_LOG}"
 fi
-UP_JSON=$(grep '"outcome"' "$UP_LOG" | tail -1)
+UP_JSON=$(grep '"outcome"' "$UP_LOG" | tail -1) || true
 
 printf '%s\n' "$UP_JSON" | grep -q '"outcome":"success"' \
   || err "Container did not start successfully.
