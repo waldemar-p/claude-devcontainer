@@ -63,6 +63,8 @@ cd ~/code/myapp && cdev
 
 On the first `cdev` the container image is built (a few minutes) and you log in to Claude once inside the container; afterwards sessions open in seconds and reuse that login.
 
+While the container starts, `cdev` shows a live status line — a rough `~NN%` (elapsed vs. the last successful start for this project, so it self-calibrates), elapsed time, and the current step from the build/startup log. If the log goes quiet for a while it appends `(quiet Ns)` — a fact, not an error; a big `npm install` or image-layer pull can legitimately pause. To turn "quiet" into a real answer, every 30s of quiet `cdev` runs one **DNS probe inside the container** and prints a verdict: *DNS OK — working, just slow* vs *DNS failing — stuck on the network* (or *still building the image* if there's no container yet). Full detail streams to a per-run log (path printed at start).
+
 ## Daily usage
 
 - `cdev` opens a Claude session. When it ends, the **container keeps running**, so the next `cdev` is instant. Stop it with `cdev-stop` when you're done for the day. After a system reboot, if Sysbox isn't running `cdev` will prompt to start it (`sudo systemctl start sysbox`).
@@ -99,6 +101,26 @@ Two things to know:
   or just ask Claude which host port a server is on.
 - **Need another port?** Pass `--port N` to `setup.sh` (or `cdev-setup`) to publish one extra
   container port — it lands on a free host port like the rest.
+
+## Container DNS
+
+Containers otherwise inherit the host's `resolv.conf` verbatim. If your host picks up an
+**IPv6 link-local nameserver** (`fe80::…%N`, e.g. from a router advertisement), that entry is
+invalid inside the container's network namespace and **breaks DNS entirely** — the symptom is
+Claude reporting `ECONNREFUSED api.anthropic.com` (and `curl` "could not resolve host") even
+though the network is fine.
+
+To prevent this, `cdev` pins the host's **IPv4** nameservers into the container:
+
+- `install.sh` detects them once and, after confirming, saves them to
+  `~/.config/claude-devcontainer/dns.conf` (edit or delete to change).
+- `setup.sh` bakes them into the project's container as `--dns=<ip>` (source: `dns.conf`, else
+  the live host resolver). IPv6, link-local, and loopback (the systemd stub) entries are dropped.
+
+The value is baked at setup time, so **re-run `cdev-setup` if your host's IPv4 nameservers
+change**, then `cdev-rebuild` to recreate the container with the new setting. (`runArgs` like
+`--dns` only apply when the container is *created*, so a plain `cdev` that reuses an existing
+container won't pick up the change.)
 
 ## Commands
 

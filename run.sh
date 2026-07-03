@@ -624,23 +624,62 @@ UP_LOG="${LOG_DIR}/up-$(date +%Y%m%d-%H%M%S).log"
 info "Starting devcontainer (building image on first run — this may take a few minutes)..."
 info "Logs: ${UP_LOG}"
 
+# stdbuf line-buffers tr so the log (and the live status below) update per line,
+# not in 4 KB blocks — otherwise the log looks frozen through a whole build /
+# npm install and you can't tell running from hung. Fall back to plain tr if
+# stdbuf is absent.
+_flush=(); command -v stdbuf >/dev/null 2>&1 && _flush=(stdbuf -oL)
 ( devcontainer up --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" 2>&1 \
-    | tr -d '\r' > "$UP_LOG" ) &
+    | "${_flush[@]}" tr -d '\r' > "$UP_LOG" ) &
 up_pid=$!
+_start=$(date +%s)
+
+# Rough ETA: elapsed ÷ the last successful up for this project. Covers the whole
+# run (build + npm install), not just buildkit steps. ponytail: crude — a rebuild
+# vs a container-reuse swings it, so it's a "~", not a promise; 240s seeds the
+# first run before any real measurement exists.
+_baseline=$(cat "${LOG_DIR}/last-up-secs" 2>/dev/null || true)
+[[ "$_baseline" =~ ^[1-9][0-9]*$ ]] || _baseline=240
 
 if [[ -t 1 ]]; then
-  _spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'; _i=0; _start=$(date +%s)
+  _spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'; _i=0
+  _quiet_note=90                   # after this many seconds of no new log output,
+  _last_size=0; _quiet_since=$_start  # annotate "(quiet Ns)" — a fact, not a verdict
+  _probe_every=30; _last_probe=0   # while quiet, actively probe this often to KNOW
   while kill -0 "$up_pid" 2>/dev/null; do
     _i=$(( (_i + 1) % ${#_spin} ))
-    _el=$(( $(date +%s) - _start ))
-    # buildkit prints "#N [step/total] …"; surface the newest as a coarse %
-    _step=$(grep -oE '\[[0-9]+/[0-9]+\]' "$UP_LOG" 2>/dev/null | tail -1 || true)
-    _pct=""
-    if [[ "$_step" =~ \[([0-9]+)/([0-9]+)\] ]]; then
-      _pct="$(( BASH_REMATCH[1] * 100 / BASH_REMATCH[2] ))% "
+    _now=$(date +%s); _el=$(( _now - _start ))
+    _pct=$(( _el * 100 / _baseline )); (( _pct > 99 )) && _pct=99
+    # track when the log last grew — output flowing means it's working; a long
+    # pause is just that, a pause (npm install / a big pull go quiet too).
+    _size=$(stat -c%s "$UP_LOG" 2>/dev/null || echo 0)
+    (( _size > _last_size )) && { _last_size=$_size; _quiet_since=$_now; }
+    _quiet=$(( _now - _quiet_since )); _q=""
+    if (( _quiet >= _quiet_note )); then
+      _q="(quiet ${_quiet}s) "
+      # Quiet ≠ broken, so don't guess — probe the one thing that actually hangs
+      # here: DNS. If the container exists, resolve inside it; a pass means it's
+      # working (just slow), a fail means it's genuinely stuck on the network.
+      if (( _now - _last_probe >= _probe_every )); then
+        _last_probe=$_now
+        _cid=$(docker ps -q --filter "label=devcontainer.local_folder=${PROJECT_DIR}" 2>/dev/null | head -1)
+        if [[ -z "$_cid" ]]; then
+          _v="\e[0;33mstill building the image (no container yet) — 'docker stats' shows if it's doing work\e[0m"
+        elif timeout 6 docker exec "$_cid" getent hosts registry.npmjs.org >/dev/null 2>&1; then
+          _v="\e[0;32mDNS OK inside the container — it's working, just slow\e[0m"
+        else
+          _v="\e[0;31mDNS is FAILING inside the container — stuck on the network, not just slow\e[0m"
+        fi
+        printf '\r\e[K[run] quiet %ds: %b\n' "$_quiet" "$_v"
+      fi
     fi
-    printf '\r\e[0;34m[run]\e[0m %s Starting container… %s%02d:%02d\e[K' \
-      "${_spin:$_i:1}" "${_pct}" $((_el / 60)) $((_el % 60))
+    # newest human status: devcontainer emits JSON {"text":"…"}; fall back to the
+    # raw last line for plain build output. Live proof of what it's actually doing.
+    _msg=$(grep -o '"text":"[^"]*"' "$UP_LOG" 2>/dev/null | tail -1 | sed 's/.*"text":"//;s/"$//')
+    [[ -z "$_msg" ]] && _msg=$(tail -n1 "$UP_LOG" 2>/dev/null)
+    _msg=$(printf '%s' "$_msg" | tr -cd '[:print:]' | cut -c1-48)
+    printf '\r\e[0;34m[run]\e[0m %s ~%d%% %02d:%02d  %s%s\e[K' \
+      "${_spin:$_i:1}" "$_pct" $((_el / 60)) $((_el % 60)) "$_q" "$_msg"
     sleep 0.2
   done
   printf '\r\e[K'
@@ -658,6 +697,8 @@ printf '%s\n' "$UP_JSON" | grep -q '"outcome":"success"' \
 Result: $UP_JSON"
 
 success "Container is up."
+# Calibrate the next run's ETA from this successful one.
+printf '%s' "$(( $(date +%s) - _start ))" > "${LOG_DIR}/last-up-secs" 2>/dev/null || true
 
 # Verify the container actually launched under Sysbox — not just that Sysbox is
 # registered with Docker. Without host isolation, container-root is host-root, so

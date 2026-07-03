@@ -47,6 +47,28 @@ host resolver (`/run/systemd/resolve/resolv.conf` if present, else `/etc/resolv.
 IPv6, link-local, and loopback (`127.x`, the systemd stub) entries are always dropped. The
 value is baked at setup time — re-run `setup.sh` if the host's IPv4 nameservers change.
 
+Two layers, because `--dns` runArgs only cover the **runtime** container:
+
+- **Runtime** — `--dns` in `runArgs` (above). Applies when the container is *created*, so a
+  plain `cdev` that reuses an existing container won't pick up a change; recreate it
+  (`cdev-rebuild`, or `docker rm -f` the container) after re-running setup.
+- **Image builds** — `setup.sh` (host-install path only) also pins the same servers as
+  Docker's daemon-wide DNS via `pin_docker_dns`, which merges `{"dns":[…]}` into
+  `/etc/docker/daemon.json` (other keys preserved, idempotent, restarts Docker only on change,
+  prompts unless `--force`). `docker build` uses the *daemon's* DNS, not `runArgs`, so without
+  this a build can hang for minutes on the poisoned host resolver during `apt`/`npm` steps.
+  `_dns_servers` is the single shared derivation for both layers.
+
+## Startup progress & the "is it stuck?" probe
+
+`run.sh` streams `devcontainer up` to a per-run log (line-buffered via `stdbuf`) and shows a
+live status line: a self-calibrating `~NN%` (elapsed ÷ the last successful start, persisted to
+`<store>/logs/last-up-secs`, 240s seed), elapsed time, and the current step. When the log stops
+growing it appends `(quiet Ns)` — a fact, not a verdict — and every 30s of quiet runs one
+active DNS probe **inside** the container (`getent hosts registry.npmjs.org`) to distinguish
+working-but-slow (probe passes) from genuinely-stuck-on-network (probe fails), or reports the
+image-build phase when no container exists yet. This is the "know, don't just wait" signal.
+
 ## Security invariants — do not weaken these
 
 - **Sysbox is the boundary, not Claude's prompts.** The agent runs as container root with all

@@ -350,6 +350,52 @@ restart_docker() {
   fi
 }
 
+# IPv4 nameservers to pin for containers: the default saved by install.sh, else
+# the live host resolver. IPv6/link-local/loopback are dropped — inheriting them
+# breaks DNS inside the container's network namespace.
+_dns_servers() {
+  local conf="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/dns.conf"
+  if [[ -r "$conf" ]]; then
+    awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $1 !~ /^127\./ {print $1}' "$conf"
+  else
+    local f=/etc/resolv.conf
+    [[ -r /run/systemd/resolve/resolv.conf ]] && f=/run/systemd/resolve/resolv.conf
+    awk '/^[[:space:]]*nameserver/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 !~ /^127\./ {print $2}' "$f"
+  fi
+}
+
+# Pin the same IPv4 nameservers as Docker's daemon-wide DNS, so IMAGE BUILDS
+# resolve too. The container's runArgs --dns only covers the runtime container;
+# `docker build` uses the daemon's DNS, which is the (possibly poisoned) host
+# resolv.conf otherwise — that's what hangs a build for minutes on a dead
+# IPv6 link-local nameserver. Merges into /etc/docker/daemon.json (other keys
+# preserved) and restarts Docker only when the value actually changes.
+pin_docker_dns() {
+  local servers daemon="/etc/docker/daemon.json" current merged
+  servers=$(_dns_servers | paste -sd, -)
+  [[ -z "$servers" ]] && { info "No IPv4 DNS to pin for Docker builds; skipping."; return 0; }
+
+  current=$(sudo cat "$daemon" 2>/dev/null || echo '{}')
+  merged=$(DNS="$servers" CUR="$current" node -e '
+    let j={}; try { j = JSON.parse(process.env.CUR || "{}"); } catch { j = {}; }
+    const want = process.env.DNS.split(",");
+    if (JSON.stringify(j.dns || []) === JSON.stringify(want)) { console.log("UNCHANGED"); process.exit(0); }
+    j.dns = want; process.stdout.write(JSON.stringify(j, null, 2) + "\n");
+  ' 2>/dev/null) || { warn "Could not compute Docker daemon DNS config; skipping."; return 0; }
+
+  [[ "$merged" == "UNCHANGED" ]] && { success "Docker daemon DNS already pinned (${servers})."; return 0; }
+
+  info "Pinning Docker daemon DNS for image builds: ${servers}  (→ ${daemon})"
+  if [[ "$FORCE" != true ]]; then
+    read -rp "Write it and restart Docker now? Running containers will stop. [y/N] " _c
+    [[ "${_c,,}" == y* ]] || { warn "Skipped daemon DNS pin — image builds may hang on DNS until set."; return 0; }
+  fi
+  printf '%s' "$merged" | sudo tee "$daemon" >/dev/null \
+    || { warn "Could not write ${daemon}; skipping."; return 0; }
+  restart_docker
+  success "Docker daemon DNS pinned."
+}
+
 # Sysbox's post-install script restarts Docker to apply new network parameters.
 # It requires ALL containers to be removed — including stopped ones — because
 # even stopped containers hold network metadata that conflicts with Sysbox's
@@ -425,6 +471,10 @@ Docs    : https://github.com/nestybox/sysbox/blob/master/docs/user-guide/trouble
   success "Sysbox installed and active."
 fi
 
+# Pin Docker's daemon-wide DNS so image builds resolve (runArgs --dns below only
+# covers the runtime container, not `docker build`). Host-install runs only.
+[[ "$FILES_ONLY" == false ]] && pin_docker_dns
+
 # ── 5. Guard against overwriting an existing container definition ─────────────
 # The definition lives in the host-only store (CONTAINER_DIR), not the project.
 
@@ -495,21 +545,9 @@ APP_PORTS_JSON=$(printf '%s\n' "${_app_ports[@]}" | sort -un \
   | while read -r p; do printf '    "127.0.0.1::%d",\n' "$p"; done)
 APP_PORTS_JSON=${APP_PORTS_JSON%,}   # drop trailing comma from the last entry
 
-# Pin the host's IPv4 nameservers as container DNS. Docker otherwise copies the
-# host resolv.conf verbatim; when the host picks up an IPv6 link-local nameserver
-# (fe80::…%N, e.g. from a router advertisement) that entry is invalid inside the
-# container netns and breaks DNS entirely. Source order: the default saved by
-# install.sh, else the live host resolver. IPv6/link-local/loopback are dropped.
-_dns_conf="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/dns.conf"
-_dns_servers() {
-  if [[ -r "$_dns_conf" ]]; then
-    awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $1 !~ /^127\./ {print $1}' "$_dns_conf"
-  else
-    local f=/etc/resolv.conf
-    [[ -r /run/systemd/resolve/resolv.conf ]] && f=/run/systemd/resolve/resolv.conf
-    awk '/^[[:space:]]*nameserver/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 !~ /^127\./ {print $2}' "$f"
-  fi
-}
+# Pin the host's IPv4 nameservers as the container's runtime DNS (--dns), so it
+# never inherits a poisoned host resolv.conf. _dns_servers is defined up top and
+# shared with pin_docker_dns (which does the same for image builds).
 DNS_RUNARGS_JSON=""
 while IFS= read -r _ip; do
   [[ -n "$_ip" ]] || continue
