@@ -75,29 +75,30 @@ On the first `cdev` the container image is built (a few minutes) and you log in 
 ## Accessing your dev server
 
 A standard set of popular dev-server ports is published for every project, so you never have to
-reconfigure forwarding per project. Each container port maps to the host at **container port +
-10000** — a predictable, scarcely-used range chosen so it won't collide with services already
-running on your host's usual ports.
+reconfigure forwarding per project: 3000, 3001, 4200, 5000, 5173, 8000, 8080, 8888, 9000 (Node,
+Angular, Flask/.NET, Vite, Django/FastAPI, Webpack/Java, Jupyter, PHP, …). Each is published to
+a **free host port that Docker picks**, so you can run several projects at once without their
+forwards clashing. `cdev` prints the mapping at startup:
 
-| Framework / use | Container port | Open on host |
-|-----------------|----------------|--------------|
-| Node / React / Next / Express | 3000 | `http://localhost:13000` |
-| Secondary Node service | 3001 | `http://localhost:13001` |
-| Angular | 4200 | `http://localhost:14200` |
-| Flask / .NET | 5000 | `http://localhost:15000` |
-| Vite | 5173 | `http://localhost:15173` |
-| Django / FastAPI / `http.server` | 8000 | `http://localhost:18000` |
-| Webpack / generic / Java | 8080 | `http://localhost:18080` |
-| Jupyter | 8888 | `http://localhost:18888` |
-| PHP / misc | 9000 | `http://localhost:19000` |
+```
+[run] Forwarded ports (container → host, this session):
+[run]     3000  → localhost:49712
+[run]     5173  → localhost:49713
+[run]     8000  → localhost:49714
+```
 
 Two things to know:
 
 - **Bind to `0.0.0.0`, not `127.0.0.1`.** A server listening only on localhost inside the
   container isn't reachable from the host. Most frameworks need a flag: `vite --host`,
   `next dev -H 0.0.0.0`, `python3 -m http.server --bind 0.0.0.0`.
+- **Host ports change per session.** Docker assigns a free port each run, so check the
+  `cdev` startup output for the current mapping. This is what lets multiple projects run
+  concurrently — fixed host ports would collide. **From inside the session** the mapping is
+  in `$CDEV_PORTS` (e.g. `3000=localhost:49712 5173=localhost:49713`) — run `echo $CDEV_PORTS`
+  or just ask Claude which host port a server is on.
 - **Need another port?** Pass `--port N` to `setup.sh` (or `cdev-setup`) to publish one extra
-  container port — it lands on the host at `N + 10000` like the rest.
+  container port — it lands on a free host port like the rest.
 
 ## Commands
 
@@ -143,7 +144,7 @@ All commands accept the flags of the underlying scripts.
 | Flag | Description |
 |------|-------------|
 | `--project-dir DIR` | Target project (default: current directory) |
-| `--port PORT` | Publish one extra container port on top of the [standard set](#accessing-your-dev-server) (host = port + 10000) |
+| `--port PORT` | Publish one extra container port on top of the [standard set](#accessing-your-dev-server) (to a free host port Docker picks) |
 | `--node-version N` | Node.js major version (default: auto-detected from host) |
 | `--sysbox-version X.Y.Z` | Sysbox CE version (default: pinned, checksum-verified) |
 | `--allow-unverified-sysbox` | Permit installing a `--sysbox-version` with no repo-pinned or upstream checksum (default: refuse) |
@@ -290,7 +291,7 @@ Each project gets a dedicated Docker volume for its inner image cache, named `<p
 Runs entirely on the host — needs only bash, git and node (shellcheck is used if installed); no Docker, Sysbox, sudo or network. It tests the real shipped code, not copies: `setup.sh` runs in `--files-only` mode against throwaway projects, and the generated `git-guard.sh` / `start-docker.sh` are exercised directly. Covered:
 
 - syntax + shellcheck for all scripts
-- generated `devcontainer.json` validity (Sysbox runtime, writable container-login store mount, baked-in `cdev-start` postStart, published ports incl. loopback `+10000` mapping, git identity incl. JSON escaping)
+- generated `devcontainer.json` validity (Sysbox runtime, writable container-login store mount, baked-in `cdev-start` postStart, published ports incl. loopback-only ephemeral mapping, git identity incl. JSON escaping)
 - `.gitignore` amendment (`.env` appended, idempotency, trailing-newline repair, existing file required)
 - input validation (unsafe project names, bad port/Node version)
 - **git-guard: `push` blocked in every form — including `git push --no-verify` — while `commit -m push`, `stash push`, `log --grep push` etc. pass through**

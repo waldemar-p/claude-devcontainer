@@ -14,29 +14,24 @@ repo URL.
 
 ## Forwarded ports
 
-`setup.sh` publishes a fixed set of popular dev-server ports for every project, each on the
-host at **container port + 10000** (a predictable, scarcely-used range that won't clash with
-host services on the standard ports). So a server on `3000` in the container is reachable at
-`http://localhost:13000` on the host.
-
-| Container | Host  | | Container | Host  |
-|-----------|-------|-|-----------|-------|
-| 3000      | 13000 | | 8000      | 18000 |
-| 3001      | 13001 | | 8080      | 18080 |
-| 4200      | 14200 | | 8888      | 18888 |
-| 5000      | 15000 | | 9000      | 19000 |
-| 5173      | 15173 | |           |       |
+`setup.sh` publishes a fixed set of popular dev-server ports for every project (`STD_PORTS`:
+3000 3001 4200 5000 5173 8000 8080 8888 9000). Each is published to a **free ephemeral host
+port that Docker picks** (not a fixed number), so several projects can run at once without
+clashing on the same host ports. `run.sh` prints the actual `container → localhost:<port>`
+mapping each session (from `docker port`), so you always know where a server landed.
 
 Key facts when touching this:
 
 - The list lives in `STD_PORTS` in `setup.sh`; `--port N` adds one more container port (also
-  published at `N + 10000`).
+  published to a free host port).
 - Published via **`appPort`** in the generated `devcontainer.json`, not `forwardPorts` — the
   devcontainer CLI (`devcontainer up`, the path `cdev` uses) ignores `forwardPorts` and only
   honors `appPort` (which maps to `docker -p`). Do not switch back to `forwardPorts`.
-- Each entry pins the loopback address (`"127.0.0.1:<host>:<container>"`). Keep the
-  `127.0.0.1:` prefix: `docker -p` defaults to `0.0.0.0`, so dropping it would expose every
-  app port on all host interfaces and break the "published ports are loopback-only" invariant.
+- Each entry is `"127.0.0.1::<container>"` — empty host port (Docker assigns a free one) with
+  the loopback address pinned. Keep the `127.0.0.1:` prefix: `docker -p` defaults to `0.0.0.0`,
+  so dropping it would expose every app port on all host interfaces and break the "published
+  ports are loopback-only" invariant. Do not put a fixed host port back (it reintroduces the
+  cross-project `port is already allocated` clash).
 - Servers must bind `0.0.0.0`, not `127.0.0.1`, to be reachable through the publish (e.g.
   `vite --host`, `next dev -H 0.0.0.0`, `python3 -m http.server --bind 0.0.0.0`).
 

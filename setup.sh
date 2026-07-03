@@ -23,9 +23,9 @@ PROJECT_DIR="$PWD"
 PORT=""              # optional extra container port, added to the standard set
 
 # Popular dev-server ports published for every project so nothing needs
-# per-project reconfiguration. Each container port is published to the host on
-# (container port + 10000) — a predictable, scarcely-used host range that avoids
-# clashing with services already running on the host's standard ports.
+# per-project reconfiguration. Each is published to a free ephemeral host port
+# (Docker picks it), so multiple projects can run at once without clashing;
+# run.sh prints the actual host port per container port each session.
 STD_PORTS=(3000 3001 4200 5000 5173 8000 8080 8888 9000)
 NODE_VERSION=""      # empty = auto-detect from host
 SYSBOX_VERSION=""    # empty = use the pinned default
@@ -53,8 +53,8 @@ Options:
   --project-dir DIR       Target project directory (default: current directory)
   --port PORT             Extra container port to publish, on top of the
                           standard set (3000 3001 4200 5000 5173 8000 8080
-                          8888 9000). Each is published on the host at
-                          (port + 10000), e.g. container 3000 → localhost:13000.
+                          8888 9000). Each is published to a free host port
+                          Docker picks; run.sh prints the mapping each session.
   --node-version VERSION  Node.js major version to install (default: auto-detected)
   --sysbox-version VER    Sysbox CE version to install (default: pinned, checksum-verified)
   --allow-unverified-sysbox  Permit installing a --sysbox-version with no
@@ -286,9 +286,9 @@ fi
 info "Project : $PROJECT_NAME  ($PROJECT_DIR)"
 if [[ "$FILES_ONLY" == false ]]; then
   info "Distro  : $DISTRO_ID ($PKG_FAMILY, $ARCH_RAW)"
-  info "Node.js : $NODE_VERSION  |  Sysbox : $SYSBOX_VERSION  |  Ports : standard set${PORT:+ + $PORT} → host +10000"
+  info "Node.js : $NODE_VERSION  |  Sysbox : $SYSBOX_VERSION  |  Ports : standard set${PORT:+ + $PORT} → free host ports"
 else
-  info "Node.js : $NODE_VERSION  |  Ports : standard set${PORT:+ + $PORT} → host +10000  (files-only mode — host install skipped)"
+  info "Node.js : $NODE_VERSION  |  Ports : standard set${PORT:+ + $PORT} → free host ports  (files-only mode — host install skipped)"
 fi
 
 # ── 4. Install Sysbox on the host (skipped if already present) ────────────────
@@ -484,13 +484,15 @@ info "Writing devcontainer.json..."
 
 # Publish the standard port set (plus any --port extra) via "appPort" — which the
 # devcontainer CLI honors (it maps to `docker -p`). "forwardPorts" is a VS Code-only
-# feature the CLI ignores, so it is NOT used here. Each container port is published
-# to the host on 127.0.0.1 at (port + 10000), e.g. 3000 → localhost:13000. The
-# explicit 127.0.0.1 keeps publishing loopback-only (docker -p defaults to 0.0.0.0).
+# feature the CLI ignores, so it is NOT used here. The host port is left empty
+# ("127.0.0.1::3000"), so Docker assigns a free ephemeral host port per container
+# port — that lets several projects run at once without clashing on fixed host
+# ports. `run.sh` prints the actual mapping each session. The explicit 127.0.0.1
+# keeps publishing loopback-only (docker -p defaults to 0.0.0.0).
 _app_ports=("${STD_PORTS[@]}")
 [[ -n "$PORT" ]] && _app_ports+=("$PORT")
 APP_PORTS_JSON=$(printf '%s\n' "${_app_ports[@]}" | sort -un \
-  | while read -r p; do printf '    "127.0.0.1:%d:%d",\n' "$((p + 10000))" "$p"; done)
+  | while read -r p; do printf '    "127.0.0.1::%d",\n' "$p"; done)
 APP_PORTS_JSON=${APP_PORTS_JSON%,}   # drop trailing comma from the last entry
 
 cat > "${CONTAINER_DIR}/devcontainer.json" <<EOF

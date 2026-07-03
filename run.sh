@@ -611,17 +611,47 @@ sync_claude_prefs
 broker_up
 trap 'broker_teardown' EXIT
 
+# devcontainer up goes silent for long stretches (docker layer pulls, npm
+# install), which reads as "stuck". Stream the full output to a host-only log
+# file and show a live spinner + elapsed time (plus a build % when buildkit emits
+# [step/total]) so the terminal always shows progress. Full detail stays in the
+# log; on failure we dump its tail.
+LOG_DIR="$(broker_store_dir)/logs"
+mkdir -p "$LOG_DIR"
+# ponytail: keep the last 5 up-logs, drop older ones
+ls -t "$LOG_DIR"/up-*.log 2>/dev/null | tail -n +6 | xargs -r rm -f || true
+UP_LOG="${LOG_DIR}/up-$(date +%Y%m%d-%H%M%S).log"
 info "Starting devcontainer (building image on first run — this may take a few minutes)..."
-# When stdout is captured via $(), devcontainer detects the missing TTY and routes
-# all progress to stdout — leaving the terminal silent. Instead: merge stdout+stderr,
-# strip spinner \r chars, show everything live via tee /dev/tty, and save to a temp
-# file so we can extract the final JSON outcome line.
-up_tmp=$(mktemp)
-trap 'rm -f "$up_tmp"; broker_teardown' EXIT
-devcontainer up --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" 2>&1 \
-  | tr -d '\r' | grep -v '(Reading database' | tee /dev/tty > "$up_tmp" \
-  || err "devcontainer up failed — see output above."
-UP_JSON=$(grep '"outcome"' "$up_tmp" | tail -1)
+info "Logs: ${UP_LOG}"
+
+( devcontainer up --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" 2>&1 \
+    | tr -d '\r' > "$UP_LOG" ) &
+up_pid=$!
+
+if [[ -t 1 ]]; then
+  _spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'; _i=0; _start=$(date +%s)
+  while kill -0 "$up_pid" 2>/dev/null; do
+    _i=$(( (_i + 1) % ${#_spin} ))
+    _el=$(( $(date +%s) - _start ))
+    # buildkit prints "#N [step/total] …"; surface the newest as a coarse %
+    _step=$(grep -oE '\[[0-9]+/[0-9]+\]' "$UP_LOG" 2>/dev/null | tail -1 || true)
+    _pct=""
+    if [[ "$_step" =~ \[([0-9]+)/([0-9]+)\] ]]; then
+      _pct="$(( BASH_REMATCH[1] * 100 / BASH_REMATCH[2] ))% "
+    fi
+    printf '\r\e[0;34m[run]\e[0m %s Starting container… %s%02d:%02d\e[K' \
+      "${_spin:$_i:1}" "${_pct}" $((_el / 60)) $((_el % 60))
+    sleep 0.2
+  done
+  printf '\r\e[K'
+fi
+
+up_rc=0; wait "$up_pid" || up_rc=$?
+if [[ $up_rc -ne 0 ]]; then
+  tail -n 40 "$UP_LOG" >&2 2>/dev/null || true
+  err "devcontainer up failed — full log: ${UP_LOG}"
+fi
+UP_JSON=$(grep '"outcome"' "$UP_LOG" | tail -1)
 
 printf '%s\n' "$UP_JSON" | grep -q '"outcome":"success"' \
   || err "Container did not start successfully.
@@ -638,6 +668,29 @@ _runtime=$(docker inspect -f '{{.HostConfig.Runtime}}' "$_cid" 2>/dev/null || tr
 [[ "$_runtime" == "sysbox-runc" ]] \
   || err "Refusing to continue: container runtime is '${_runtime:-unknown}', not sysbox-runc.
 Host isolation is NOT in effect. Re-run ${SCRIPT_DIR}/setup.sh and rebuild."
+
+# Show the auto-assigned host ports. Docker picks a free ephemeral port per
+# container port (see setup.sh appPort), so multiple projects run without
+# clashing — but that means the host port differs each session, so print it.
+# A container can't query its own published host ports, so also hand the map
+# into the session as $CDEV_PORTS: both you (echo $CDEV_PORTS) and Claude can
+# read it any time to know where a dev server landed on the host.
+_ports=$(docker port "$_cid" 2>/dev/null \
+  | sed -n 's#^\([0-9]*\)/tcp -> 127\.0\.0\.1:\([0-9]*\)$#\1 \2#p' | sort -n)
+CDEV_PORTS=""
+if [[ -n "$_ports" ]]; then
+  info "Forwarded ports (container → host, this session):"
+  while read -r _c _h; do
+    [[ -n "$_c" ]] || continue
+    info "$(printf '    %-5s → localhost:%s' "$_c" "$_h")"
+    CDEV_PORTS+="${_c}=localhost:${_h} "
+  done <<<"$_ports"
+  CDEV_PORTS="${CDEV_PORTS% }"
+  info "  (inside the session: echo \$CDEV_PORTS, or just ask Claude)"
+fi
+# Passed to the session below via --remote-env (shell and claude alike).
+CDEV_PORT_ARGS=()
+[[ -n "$CDEV_PORTS" ]] && CDEV_PORT_ARGS=(--remote-env "CDEV_PORTS=${CDEV_PORTS}")
 
 # Attach the agent to the broker network and collect proxy/CA env for the session.
 broker_connect
@@ -687,7 +740,7 @@ fi
 if [[ "$OPEN_SHELL" == true ]]; then
   info "Opening bash session inside container..."
   devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" \
-    "${BROKER_ENV_ARGS[@]}" -- bash -l
+    "${BROKER_ENV_ARGS[@]}" "${CDEV_PORT_ARGS[@]}" -- bash -l
 else
   # Stage parsed .env variables in the container (root-only file, via stdin).
   if (( ENV_COUNT > 0 )); then
@@ -725,7 +778,7 @@ else
   # the host's grant. Use `cdev-logout` to revoke the container's login.
   devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" \
     --remote-env IS_SANDBOX=1 \
-    "${BROKER_ENV_ARGS[@]}" \
+    "${BROKER_ENV_ARGS[@]}" "${CDEV_PORT_ARGS[@]}" \
     -- bash -ic 'if [ -f /root/.cdev-env ]; then set -a; . /root/.cdev-env; set +a; rm -f /root/.cdev-env; fi; claude'
   info "Session closed — container login preserved (host untouched)."
 fi
