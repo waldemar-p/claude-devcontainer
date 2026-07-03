@@ -30,8 +30,23 @@ mkdir -p "$(dirname "$INSTALL_DIR")"
 
 if [[ -d "${INSTALL_DIR}/.git" ]]; then
   info "Updating existing clone at ${INSTALL_DIR} ..."
-  git -C "$INSTALL_DIR" pull --ff-only
-  success "Repository up to date."
+  git -C "$INSTALL_DIR" fetch --quiet origin
+  branch=$(git -C "$INSTALL_DIR" rev-parse --abbrev-ref HEAD)
+
+  # An update hard-resets to origin, discarding any local edits/commits. Warn
+  # first if the user changed anything, so it isn't lost silently.
+  dirty=$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=no)
+  ahead=$(git -C "$INSTALL_DIR" rev-list "origin/${branch}..HEAD" 2>/dev/null || true)
+  if [[ -n "$dirty" || -n "$ahead" ]]; then
+    info "Local changes in ${INSTALL_DIR} will be discarded on update:"
+    [[ -n "$dirty" ]] && git -C "$INSTALL_DIR" status --short --untracked-files=no
+    [[ -n "$ahead" ]] && info "  + $(echo "$ahead" | grep -c .) local commit(s) not on origin/${branch}"
+    read -rp "[install] Overwrite them and reset to origin/${branch}? [y/N] " ans || ans=""
+    [[ "${ans,,}" == y* ]] || err "Aborted — nothing changed. Stash or push your changes, then re-run."
+  fi
+
+  git -C "$INSTALL_DIR" reset --quiet --hard "origin/${branch}"
+  success "Repository reset to origin/${branch}."
 else
   info "Cloning into ${INSTALL_DIR} ..."
   git clone "$REPO_URL" "$INSTALL_DIR"
