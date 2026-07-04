@@ -597,6 +597,11 @@ ENV DEBIAN_FRONTEND=noninteractive
 # bypassPermissions mode to work even though the container runs as root.
 # Sysbox provides the actual security boundary, not Claude's permission prompts.
 ENV IS_SANDBOX=1
+# Relocate .claude.json (the OAuth session) from $HOME into the already-shared
+# /root/.claude bind mount, so logging in once in any container makes every
+# other container (same or different project) already logged in — using this
+# store's OWN grant, never the host's ~/.claude (which is never mounted).
+ENV CLAUDE_CONFIG_DIR=/root/.claude
 
 # ── System tools + Docker CE ──────────────────────────────────────────────────
 RUN apt-get update && apt-get install -y ca-certificates curl gnupg lsb-release git \
@@ -720,8 +725,11 @@ set -euo pipefail
 
 # ── Claude config ────────────────────────────────────────────────────────────
 # The container keeps its OWN persistent Claude login in the read-write store
-# mounted at /root/.claude (shared across projects). The host's ~/.claude is NOT
-# mounted into the container at all — host credentials (.credentials.json,
+# mounted at /root/.claude (shared across projects). CLAUDE_CONFIG_DIR=/root/.claude
+# (set in the Dockerfile) relocates .claude.json — which holds the OAuth session,
+# not just .credentials.json — into that same mount, so logging in once in any
+# container makes every other container already logged in. The host's ~/.claude is
+# NOT mounted into the container at all — host credentials (.credentials.json,
 # .claude.json) and past-session transcripts (projects/, history, todos/) never
 # enter the container, so a rogue agent cannot read or exfiltrate them and there
 # is no in-container mask for it to lift. run.sh copies an allowlist of non-auth

@@ -285,7 +285,7 @@ Same caveat as the push guard: container root holds `CAP_SYS_ADMIN` and could `u
 
 ## Session isolation
 
-- The container has its **own persistent Claude login** — a separate OAuth grant stored in `~/.config/claude-devcontainer/claude-home` (shared across all your projects), mounted read-write at `/root/.claude`. You log in **once** inside the container with `claude`; it persists across sessions.
+- The container has its **own persistent Claude login** — a separate OAuth grant stored in `~/.config/claude-devcontainer/claude-home` (shared across all your projects), mounted read-write at `/root/.claude`. `CLAUDE_CONFIG_DIR=/root/.claude` (set in the Dockerfile) keeps the OAuth session (`.claude.json`, not just `.credentials.json`) inside that mount too, so logging in **once** in any devcontainer — concurrent or sequential, same or different project — leaves every other one already logged in.
 - The host's `~/.claude` is **never mounted** into the container. Before each session `run.sh` copies only an allowlist of non-auth preferences (`settings.json` with sandbox stripped and `bypassPermissions` forced, global `CLAUDE.md`) into the container's store. Host credentials (`.credentials.json`, `.claude.json`) and past-session transcripts (`projects/`, history, `todos/`) never enter the container, so the host's grant can be neither read, used, nor revoked.
 - Because the container's grant is independent, its token refresh and logout never affect the host. There is no logout on session exit; the container's login persists.
 - To revoke the container's login (all devcontainers at once), run `cdev-logout`.

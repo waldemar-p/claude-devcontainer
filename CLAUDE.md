@@ -59,6 +59,17 @@ Two layers, because `--dns` runArgs only cover the **runtime** container:
   this a build can hang for minutes on the poisoned host resolver during `apt`/`npm` steps.
   `_dns_servers` is the single shared derivation for both layers.
 
+## Shared Claude login
+
+`/root/.claude` is bind-mounted to a host-only store shared across all projects, but by
+default Claude Code writes the OAuth session (`.claude.json`, not just `.credentials.json`)
+to `$HOME` — outside that mount — so each container would re-prompt login. The Dockerfile
+sets `ENV CLAUDE_CONFIG_DIR=/root/.claude`, which relocates the whole config tree (including
+`.claude.json`) into the mount, so logging in once in any devcontainer leaves every other one
+(concurrent or sequential, same or different project) already logged in — using the store's
+own OAuth grant, never the host's `~/.claude` (which is never mounted). Baked into the image
+at build time — recreate the container (`cdev-rebuild`) to pick up a change here.
+
 ## Startup progress & the "is it stuck?" probe
 
 `run.sh` streams `devcontainer up` to a per-run log (line-buffered via `stdbuf`) and shows a

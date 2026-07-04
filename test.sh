@@ -82,6 +82,8 @@ check "devcontainer.json is valid JSON with expected content" node -e '
 
 check "Dockerfile sets IS_SANDBOX and installs guard" \
   bash -c 'grep -q "ENV IS_SANDBOX=1" "$1" && grep -q "COPY git-guard.sh /usr/local/bin/git" "$1"' _ "$DC/Dockerfile"
+check "Dockerfile sets CLAUDE_CONFIG_DIR to the shared /root/.claude mount" \
+  grep -q 'ENV CLAUDE_CONFIG_DIR=/root/.claude' "$DC/Dockerfile"
 check "Dockerfile bakes start-docker.sh into the image" \
   grep -q 'COPY start-docker.sh /usr/local/bin/cdev-start' "$DC/Dockerfile"
 check "devcontainer.json mounts broker CA dir" \

@@ -1,4 +1,5 @@
 .claude/
+.omc/
 __pycache__/
 *.log
 *.tmp
