@@ -67,8 +67,20 @@ to `$HOME` — outside that mount — so each container would re-prompt login. T
 sets `ENV CLAUDE_CONFIG_DIR=/root/.claude`, which relocates the whole config tree (including
 `.claude.json`) into the mount, so logging in once in any devcontainer leaves every other one
 (concurrent or sequential, same or different project) already logged in — using the store's
-own OAuth grant, never the host's `~/.claude` (which is never mounted). Baked into the image
-at build time — recreate the container (`cdev-rebuild`) to pick up a change here.
+own OAuth grant, never the host's (whose `~/.claude` root is never mounted). Baked into the
+image at build time — recreate the container (`cdev-rebuild`) to pick up a change here.
+
+## Shared Claude methods (skills/commands/agents/hooks/output-styles)
+
+`setup.sh` mounts these five host `~/.claude/<dir>` subdirectories **read-only** into the
+container's `/root/.claude/<dir>`, one at a time, only if present (`CLAUDE_METHOD_DIRS` in
+setup.sh). This is the one named exception to "host `~/.claude` never enters the container" —
+it's scoped to these dirs alone, never the `~/.claude` root, so auth/session files stay
+unreachable regardless of what else lives in the host's `~/.claude`. `plugins/` is excluded on
+purpose: already shared via the read-write login store + copied `settings.json`, and Claude
+writes into `plugins/cache`/`plugins/data` at runtime, which a read-only mount would break.
+Static at container creation like the DNS/broker-CA mounts — `cdev-rebuild` after adding a
+method dir on the host for the first time.
 
 ## Startup progress & the "is it stuck?" probe
 
@@ -86,9 +98,10 @@ image-build phase when no container exists yet. This is the "know, don't just wa
   permissions bypassed; container root maps to an unprivileged host user. Host safety comes
   from Sysbox, launching the container from a host-only definition (`--override-config`, so an
   in-workspace `.devcontainer/` is ignored), a runtime check that the container actually runs
-  under `sysbox-runc`, the host `~/.claude` staying on the host (only a non-auth preferences
-  allowlist is copied into the container's store), the read-only `.git` masks, and no push
-  credentials ever entering the container.
+  under `sysbox-runc`, the host `~/.claude` **root** staying on the host (only a non-auth
+  preferences allowlist is copied into the container's store, plus read-only mounts of five
+  named method dirs — see below), the read-only `.git` masks, and no push credentials ever
+  entering the container.
 - **`.env` secrets** are injected per session over **stdin** (never as argv, never on disk in
   the container) and the `.env` path is masked. Anything injected as a plain env var **is
   readable by the agent by design**.

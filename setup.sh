@@ -276,12 +276,27 @@ CONTAINER_DIR="${BROKER_STORE}/container"
 # ── 3d. Shared container Claude home (host-only; must match run.sh CLAUDE_HOME_STORE)
 # The container's OWN persistent Claude login lives here, mounted read-write at
 # /root/.claude. Shared across every project so you log in once. Decoupled from
-# the host's ~/.claude (mounted read-only, prefs only) — the container's separate
-# OAuth grant means its token refresh / logout never touches the host's.
+# the host's own OAuth grant — its token refresh / logout never touches the host's.
 CLAUDE_HOME_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/claude-home"
 if [[ "$FILES_ONLY" == false ]]; then
   mkdir -p "${CLAUDE_HOME_STORE}"
 fi
+
+# ── 3e. Host-authored methods, mounted read-only (see README "Session isolation")
+# Named exception to "host ~/.claude never enters the container": these five
+# dirs only, one at a time, read-only, never the ~/.claude root — so auth/
+# session files are never reachable this way. Skipped if absent, so a host
+# without them gets no mount (and no dir created on the host).
+# plugins/ excluded: already shared via CLAUDE_HOME_STORE + settings.json, and
+# Claude writes into plugins/cache + plugins/data at runtime (read-only would break it).
+HOST_CLAUDE="${HOST_CLAUDE:-$HOME/.claude}"
+CLAUDE_METHOD_DIRS=(commands agents skills hooks output-styles)
+METHOD_MOUNTS_JSON=""
+for _d in "${CLAUDE_METHOD_DIRS[@]}"; do
+  [[ -d "${HOST_CLAUDE}/${_d}" ]] || continue
+  METHOD_MOUNTS_JSON+=$(printf ',\n    "source=%s/%s,target=/root/.claude/%s,type=bind,readonly=true"' \
+    "${HOST_CLAUDE}" "${_d}" "${_d}")
+done
 
 info "Project : $PROJECT_NAME  ($PROJECT_DIR)"
 if [[ "$FILES_ONLY" == false ]]; then
@@ -523,12 +538,12 @@ fi
 # ── 6. devcontainer.json ──────────────────────────────────────────────────────
 # Uses <<EOF (unquoted) so bash expands $PROJECT_NAME, $NODE_VERSION,
 # $CLAUDE_CODE_VERSION, $APP_PORTS_JSON, $VOLUME_NAME, $BROKER_STORE,
-# $CLAUDE_HOME_STORE and $GIT_ENV_JSON into absolute, host-owned values.
+# $CLAUDE_HOME_STORE, $METHOD_MOUNTS_JSON and $GIT_ENV_JSON into absolute,
+# host-owned values.
 # remoteUser: "root" — required so Claude Code can manage the inner Docker daemon.
 # Sysbox provides host isolation, so container-root does not mean host-root.
-# The host's own ~/.claude is intentionally NOT mounted (see start-docker.sh /
-# run.sh): the container keeps its own login, and host auth/transcripts never
-# enter the container — so there is nothing for the agent to unmask and read.
+# Host ~/.claude root is NOT mounted (own login, no host auth/transcripts) —
+# except $METHOD_MOUNTS_JSON above, the named read-only method dirs.
 
 info "Writing devcontainer.json..."
 
@@ -572,7 +587,7 @@ ${GIT_ENV_JSON}
   "mounts": [
     "source=${VOLUME_NAME},target=/var/lib/docker,type=volume",
     "source=${CLAUDE_HOME_STORE},target=/root/.claude,type=bind,consistency=cached",
-    "source=${BROKER_STORE}/mitmproxy,target=/usr/local/share/cdev-ca,type=bind,readonly=true"
+    "source=${BROKER_STORE}/mitmproxy,target=/usr/local/share/cdev-ca,type=bind,readonly=true"${METHOD_MOUNTS_JSON}
   ],
   "appPort": [
 ${APP_PORTS_JSON}

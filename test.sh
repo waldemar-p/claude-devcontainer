@@ -24,6 +24,8 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 # Keep any host-store writes inside the sandbox (real runs use ~/.config).
 export XDG_CONFIG_HOME="$TMP/xdg"
+# Same, for setup.sh's host-methods lookup (real ~/.claude/skills must not leak in).
+export HOST_CLAUDE="$TMP/no-such-host-claude"
 
 # ── 1. Syntax and lint ────────────────────────────────────────────────────────
 section "Syntax & lint"
@@ -65,10 +67,13 @@ check "devcontainer.json is valid JSON with expected content" node -e '
   const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   const assert = (cond, msg) => { if (!cond) { console.error(msg); process.exit(1); } };
   assert(c.runArgs.includes("--runtime=sysbox-runc"), "sysbox runtime missing");
-  assert(!c.mounts.some(m => m.includes("/root/.claude-host")),
-    "host ~/.claude must NOT be mounted into the container");
-  assert(c.mounts.some(m => /target=\/root\/\.claude,/.test(m) && !m.includes("readonly")),
-    "writable /root/.claude store mount missing");
+  const claudeHomeMount = c.mounts.find(m => /target=\/root\/\.claude,/.test(m) && !m.includes("readonly"));
+  assert(claudeHomeMount, "writable /root/.claude store mount missing");
+  assert(claudeHomeMount.includes("claude-devcontainer/claude-home"),
+    "/root/.claude must mount the claude-devcontainer store, not something else");
+  const claudeHomeSource = claudeHomeMount.match(/^source=([^,]+),/)[1];
+  assert(claudeHomeSource !== process.env.HOME + "/.claude",
+    "the real host ~/.claude must NOT be the source of the /root/.claude mount");
   assert(c.postStartCommand === "/usr/local/bin/cdev-start",
     "postStartCommand must be the baked-in path, not a workspace file");
   assert(!("forwardPorts" in c), "forwardPorts should not be used (CLI ignores it)");
@@ -90,6 +95,39 @@ check "devcontainer.json mounts broker CA dir" \
   grep -q 'target=/usr/local/share/cdev-ca' "$DC/devcontainer.json"
 check "start-docker.sh trusts broker CA when present" \
   grep -q 'cdev-ca/mitmproxy-ca-cert.pem' "$DC/start-docker.sh"
+
+# ── 2d. Host methods (skills/commands/…) mounted read-only, if present ────────
+section "host-authored methods (read-only mounts)"
+
+METHOD_DIRS=(commands agents skills hooks output-styles)
+METHC="$TMP/host-claude-methods"
+mkdir -p "$METHC"
+for d in "${METHOD_DIRS[@]}"; do mkdir -p "$METHC/$d"; done
+echo x > "$METHC/skills/example.md"
+HOST_CLAUDE="$METHC" ./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+
+for d in "${METHOD_DIRS[@]}"; do
+  check "present dir ($d) mounted read-only" \
+    grep -qF "source=$METHC/$d,target=/root/.claude/$d,type=bind,readonly=true" "$DC/devcontainer.json"
+done
+check "devcontainer.json still valid JSON" node -e \
+  'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$DC/devcontainer.json"
+
+# None of the five exist on the host → none mounted (the common case).
+rm -rf "$METHC"; mkdir -p "$METHC"
+HOST_CLAUDE="$METHC" ./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+for d in "${METHOD_DIRS[@]}"; do
+  checkf "absent dir ($d) not mounted" grep -q "target=/root/.claude/$d" "$DC/devcontainer.json"
+done
+
+# Auth/session must never be reachable this way, no matter what's on the host.
+mkdir -p "$METHC/projects/keep"
+echo x > "$METHC/.claude.json"
+echo x > "$METHC/.credentials.json"
+HOST_CLAUDE="$METHC" ./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+checkf "host .claude.json never mounted"    grep -q 'target=/root/.claude/\.claude\.json'    "$DC/devcontainer.json"
+checkf "host .credentials.json never mounted" grep -q 'target=/root/.claude/\.credentials\.json' "$DC/devcontainer.json"
+checkf "host projects/ never mounted"       grep -q 'target=/root/.claude/projects'          "$DC/devcontainer.json"
 
 # ── 2c. Container DNS pinning ────────────────────────────────────────────────
 # A saved dns.conf is baked into runArgs as --dns; IPv6/link-local/loopback are
@@ -266,7 +304,7 @@ echo '{"token":"HOST"}'     > "$HOSTC/.credentials.json"
 echo '{"oauthAccount":"h"}' > "$HOSTC/.claude.json"
 echo 'host memo'            > "$HOSTC/CLAUDE.md"
 cat > "$HOSTC/settings.json" <<'JSON'
-{"model":"opus","sandbox":{"enabled":true},"permissions":{"defaultMode":"plan","allow":["Bash(ls:*)"]}}
+{"model":"opus","sandbox":{"enabled":true},"permissions":{"defaultMode":"plan","allow":["Bash(ls:*)"]},"enabledPlugins":{"ponytail@ponytail":true}}
 JSON
 # The container's OWN persistent login lives in the store — sync must not touch it.
 echo '{"token":"CONTAINER"}' > "$STORE/.credentials.json"
@@ -285,6 +323,7 @@ check "settings merged: sandbox stripped, bypass forced, prefs kept" node -e '
   assert(s.model === "opus", "host pref lost");
   assert(Array.isArray(s.permissions.allow) && s.permissions.allow[0] === "Bash(ls:*)",
     "permission allowlist lost");
+  assert(s.enabledPlugins["ponytail@ponytail"] === true, "enabledPlugins lost (plugins would vanish from every container)");
 ' "$STORE/settings.json"
 
 # No host settings.json → minimal bypass settings are written
