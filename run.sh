@@ -564,7 +564,8 @@ fi
 
 if [[ "$OPEN_REBUILD" == true ]]; then
   info "Rebuilding devcontainer image (this may take a few minutes)..."
-  devcontainer build --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" \
+  # ponytail: `build` (unlike up/exec) has no --override-config flag, only --config
+  devcontainer build --workspace-folder "$PROJECT_DIR" --config "$CONTAINER_CFG" \
     || err "devcontainer build failed — see output above."
   success "Image rebuilt."
 fi
