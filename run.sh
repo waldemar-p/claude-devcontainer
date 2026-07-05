@@ -132,6 +132,19 @@ broker_net()       { printf 'cdev-broker-%s-%s' "$PROJECT_NAME" "$(broker_hash)"
 broker_smtp_name() { printf 'cdev-smtp-%s-%s'   "$PROJECT_NAME" "$(broker_hash)"; }
 broker_mitm_name() { printf 'cdev-mitm-%s-%s'   "$PROJECT_NAME" "$(broker_hash)"; }
 
+# Docker's default bridge MTU (1500) can exceed the host's real path MTU (e.g.
+# PPPoE DSL, often 1492) — TCP then hangs on anything past a few small packets
+# instead of failing fast. setup.sh only bakes a --network=<name> runArg when
+# install.sh's probe (mtu.conf) found actual clamping, so this is a no-op on a
+# plain 1500 connection. Same name formula as setup.sh's AGENT_NET_NAME.
+agent_net() { printf 'cdev-net-%s-%s' "$PROJECT_NAME" "$(broker_hash)"; }
+agent_net_up() {
+  local mtu; mtu=$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/mtu.conf" 2>/dev/null || true)
+  [[ "$mtu" =~ ^[0-9]+$ && "$mtu" != 1500 ]] || return 0
+  docker network inspect "$(agent_net)" >/dev/null 2>&1 && return 0
+  docker network create --opt "com.docker.network.driver.mtu=${mtu}" "$(agent_net)" >/dev/null
+}
+
 # Start the per-project broker sidecars BEFORE the agent container, so the
 # mitmproxy CA exists when the agent's postStart trusts it. Idempotent.
 broker_up() {
@@ -617,6 +630,7 @@ sync_claude_prefs
 # Tear them down on exit so secrets only live in broker memory during a session.
 broker_up
 trap 'broker_teardown' EXIT
+agent_net_up
 
 # devcontainer up goes silent for long stretches (docker layer pulls, npm
 # install), which reads as "stuck". Stream the full output to a host-only log

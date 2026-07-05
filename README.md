@@ -124,6 +124,16 @@ change**, then `cdev-rebuild` to recreate the container with the new setting. (`
 `--dns` only apply when the container is *created*, so a plain `cdev` that reuses an existing
 container won't pick up the change.)
 
+## Container network MTU
+
+Some connections (PPPoE DSL, some VPNs) have a real path MTU below Ethernet's 1500, which
+Docker's default bridge doesn't know about — TCP then hangs on anything past a few small
+packets instead of failing fast (symptom: Claude replies once, then hangs on the next request).
+`install.sh` probes this once (a DF-flagged ping) and saves it to
+`~/.config/claude-devcontainer/mtu.conf`. When it's below 1500, `setup.sh` gives the project's
+container its own Docker network pinned to that MTU (`run.sh` creates it); a plain 1500 is a
+no-op — the container stays on Docker's default bridge.
+
 ## Commands
 
 | Command | Description |

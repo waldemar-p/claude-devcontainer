@@ -104,6 +104,24 @@ else
   fi
 fi
 
+# ── Container network MTU ─────────────────────────────────────────────────────
+# Some connections (PPPoE DSL, some VPNs) have a real path MTU below Ethernet's
+# 1500, which Docker's default bridge doesn't know about — TCP then hangs on
+# anything past a few small packets instead of failing fast. A DF-flagged ping
+# makes the kernel report the real MTU on failure; save it (1500 = no clamping
+# needed) so setup.sh can give the container its own network pinned to it.
+MTU_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/mtu.conf"
+if [[ -f "$MTU_CONF" ]]; then
+  success "Container network MTU already set: $(cat "$MTU_CONF") ($MTU_CONF)"
+elif command -v ping >/dev/null 2>&1; then
+  DETECTED_MTU=1500
+  _probe=$(ping -M do -s 1472 -c 1 -W 2 1.1.1.1 2>&1) || true
+  [[ "$_probe" =~ mtu=([0-9]+) ]] && DETECTED_MTU="${BASH_REMATCH[1]}"
+  mkdir -p "$(dirname "$MTU_CONF")"
+  printf '%s\n' "$DETECTED_MTU" > "$MTU_CONF"
+  success "Saved container network MTU (${DETECTED_MTU}) → $MTU_CONF"
+fi
+
 # ── Done ──────────────────────────────────────────────────────────────────────
 
 echo ""

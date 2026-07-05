@@ -63,6 +63,20 @@ Two layers, because `--dns` runArgs only cover the **runtime** container:
   this a build can hang for minutes on the poisoned host resolver during `apt`/`npm` steps.
   `_dns_servers` is the single shared derivation for both layers.
 
+## Container network MTU
+
+Some connections (PPPoE DSL, some VPNs) have a real path MTU below Ethernet's 1500, which
+Docker's default bridge doesn't know about — TCP then hangs on anything past a few small
+packets instead of failing fast, rather than erroring immediately (symptom: Claude replies
+once, then hangs on the next request with a slow retry). `install.sh` probes this once (a
+DF-flagged ping to `1.1.1.1`; the kernel reports the real MTU on failure) into
+`<config>/claude-devcontainer/mtu.conf` (1500 = no clamping needed). When it's below 1500,
+`setup.sh` bakes a `--network=cdev-net-<project>-<hash>` runArg and `run.sh`'s `agent_net_up`
+creates that network with `--opt com.docker.network.driver.mtu=<mtu>` before `devcontainer up`
+runs — scoped to the project, unlike the DNS daemon-wide pin, so it never touches Docker's
+default bridge or other containers on the host. A plain 1500 skips all of this (no runArg, no
+network created) since Docker's default bridge is already correct.
+
 ## Shared Claude login
 
 `/root/.claude` is bind-mounted to a host-only store shared across all projects, but by

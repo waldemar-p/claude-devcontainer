@@ -149,6 +149,24 @@ check "saved IPv4 nameservers baked into runArgs, IPv6/loopback dropped" node -e
 ' "$DC/devcontainer.json"
 rm -f "$DNS_CONF"
 
+# ── 2c2. Container network MTU pinning ───────────────────────────────────────
+# A clamped mtu.conf (PPPoE DSL etc.) gets its own --network runArg; a plain
+# 1500 does not, since Docker's default bridge already behaves correctly then.
+section "container network MTU pinning"
+
+MTU_CONF="$XDG_CONFIG_HOME/claude-devcontainer/mtu.conf"
+mkdir -p "$(dirname "$MTU_CONF")"
+printf '1492\n' > "$MTU_CONF"
+./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+check "clamped MTU gets a --network runArg" \
+  grep -q -- '--network=cdev-net-' "$DC/devcontainer.json"
+
+printf '1500\n' > "$MTU_CONF"
+./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+checkf "plain 1500 MTU does not add a --network runArg" \
+  grep -q -- '--network=cdev-net-' "$DC/devcontainer.json"
+rm -f "$MTU_CONF"
+
 # ── 2b. Build-dependency pinning (reproducible images) ───────────────────────
 section "build dependency pinning"
 

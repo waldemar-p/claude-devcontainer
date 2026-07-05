@@ -252,6 +252,8 @@ fi  # FILES_ONLY == false
 # A path hash prevents collision between two projects with the same basename.
 VOLUME_SUFFIX=$(printf '%s' "$PROJECT_DIR" | md5sum | cut -c1-8)
 VOLUME_NAME="${PROJECT_NAME}-${VOLUME_SUFFIX}-docker-data"
+# Same suffix as run.sh's broker_hash(), so both scripts name it identically.
+AGENT_NET_NAME="cdev-net-${PROJECT_NAME}-${VOLUME_SUFFIX}"
 
 # ── 3c. Per-project broker store (host-only; must match run.sh broker_store_dir)
 # Holds real secret values, the manifest, and the mitmproxy CA. The CA subdir is
@@ -569,6 +571,18 @@ while IFS= read -r _ip; do
   DNS_RUNARGS_JSON+=$(printf ',\n    "--dns=%s"' "$_ip")
 done < <(_dns_servers)
 
+# Some connections (PPPoE DSL, some VPNs) have a real path MTU below Ethernet's
+# 1500, which Docker's default bridge doesn't know about — TCP then hangs on
+# anything past a few small packets instead of failing fast. install.sh probes
+# this into mtu.conf; only when it found actual clamping (not plain 1500) does
+# the container get its own network at that MTU (created by run.sh) instead of
+# the host-wide default bridge.
+NET_RUNARGS_JSON=""
+MTU_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/mtu.conf"
+if [[ -r "$MTU_CONF" ]] && ! grep -qx 1500 "$MTU_CONF"; then
+  NET_RUNARGS_JSON=$(printf ',\n    "--network=%s"' "$AGENT_NET_NAME")
+fi
+
 cat > "${CONTAINER_DIR}/devcontainer.json" <<EOF
 {
 ${GIT_ENV_JSON}
@@ -582,7 +596,7 @@ ${GIT_ENV_JSON}
     }
   },
   "runArgs": [
-    "--runtime=sysbox-runc"${DNS_RUNARGS_JSON}
+    "--runtime=sysbox-runc"${DNS_RUNARGS_JSON}${NET_RUNARGS_JSON}
   ],
   "mounts": [
     "source=${VOLUME_NAME},target=/var/lib/docker,type=volume",
