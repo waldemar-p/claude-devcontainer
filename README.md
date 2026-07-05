@@ -112,8 +112,10 @@ though the network is fine.
 
 To prevent this, `cdev` pins the host's **IPv4** nameservers into the container:
 
-- `install.sh` detects them once and, after confirming, saves them to
-  `~/.config/claude-devcontainer/dns.conf` (edit or delete to change).
+- `install.sh` detects them once, appends two public fallbacks (Quad9 `9.9.9.9`, DNS4EU
+  `86.54.11.100`) so a router/ISP DNS hiccup doesn't kill container DNS, and saves the result
+  (max 3 — glibc only reads 3 `nameserver` lines) to `~/.config/claude-devcontainer/dns.conf`
+  (edit or delete to change).
 - `setup.sh` bakes them into the project's container as `--dns=<ip>` (source: `dns.conf`, else
   the live host resolver). IPv6, link-local, and loopback (the systemd stub) entries are dropped.
 

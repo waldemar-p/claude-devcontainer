@@ -95,7 +95,11 @@ else
   [[ -t 0 ]] && { read -rp "[install] Pin these as the container DNS default? [Y/n] " ans || ans="y"; }
   if [[ "${ans,,}" != n* ]]; then
     mkdir -p "$(dirname "$DNS_CONF")"
-    printf '%s\n' "$DETECTED_DNS" > "$DNS_CONF"
+    # Append public fallbacks so a host resolver hiccup (router reboot, ISP DNS
+    # outage) doesn't take out container DNS entirely: Quad9 (non-profit, no
+    # IP/query logging) and DNS4EU unfiltered (EU-operated). glibc only reads
+    # the first 3 nameserver lines, so cap the total there.
+    { printf '%s\n' "$DETECTED_DNS"; printf '9.9.9.9\n86.54.11.100\n'; } | head -n 3 > "$DNS_CONF"
     success "Saved container DNS default → $DNS_CONF"
   fi
 fi

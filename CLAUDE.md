@@ -47,6 +47,10 @@ host resolver (`/run/systemd/resolve/resolv.conf` if present, else `/etc/resolv.
 IPv6, link-local, and loopback (`127.x`, the systemd stub) entries are always dropped. The
 value is baked at setup time — re-run `setup.sh` if the host's IPv4 nameservers change.
 
+`install.sh` appends two public fallbacks (Quad9 `9.9.9.9`, DNS4EU `86.54.11.100`) after the
+detected host nameserver(s), capped at 3 total — glibc only reads the first 3 `nameserver`
+lines — so a router/ISP DNS outage doesn't take out container DNS entirely.
+
 Two layers, because `--dns` runArgs only cover the **runtime** container:
 
 - **Runtime** — `--dns` in `runArgs` (above). Applies when the container is *created*, so a

@@ -595,6 +595,12 @@ fi
 
 # ── 4. Start the container (no-op if already running) ────────────────────────
 
+# `up` reuses an existing container by default even after --rebuild, since
+# runArgs (e.g. --dns) live outside the image it just rebuilt. Force a fresh
+# container on --rebuild so config changes actually take effect.
+UP_EXTRA_ARGS=()
+[[ "$OPEN_REBUILD" == true ]] && UP_EXTRA_ARGS=(--remove-existing-container)
+
 # Remember whether the container was already up — .env variables are injected
 # per-session either way, but the message should make that explicit.
 WAS_RUNNING=false
@@ -630,7 +636,7 @@ info "Logs: ${UP_LOG}"
 # npm install and you can't tell running from hung. Fall back to plain tr if
 # stdbuf is absent.
 _flush=(); command -v stdbuf >/dev/null 2>&1 && _flush=(stdbuf -oL)
-( devcontainer up --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" 2>&1 \
+( devcontainer up --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" "${UP_EXTRA_ARGS[@]}" 2>&1 \
     | "${_flush[@]}" tr -d '\r' > "$UP_LOG" ) &
 up_pid=$!
 _start=$(date +%s)
