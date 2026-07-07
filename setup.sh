@@ -11,6 +11,7 @@
 #   ./setup.sh --port 8090                 # publish an extra port (on top of the standard set)
 #   ./setup.sh --node-version 20           # override auto-detected Node.js version
 #   ./setup.sh --sysbox-version 0.6.3      # override the pinned default Sysbox version
+#   ./setup.sh --cpus 2 --memory 4g        # cap container CPU (2 cores) and memory (4GB)
 #   ./setup.sh --force                     # overwrite existing config without prompting
 #   ./setup.sh --help                      # show this message
 set -euo pipefail
@@ -21,6 +22,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 PROJECT_DIR="$PWD"
 PORT=""              # optional extra container port, added to the standard set
+CPUS=""              # optional --cpus cap for runArgs (docker run --cpus); empty = no cap
+MEMORY=""            # optional --memory cap for runArgs (docker run --memory); empty = no cap
 
 # Popular dev-server ports published for every project so nothing needs
 # per-project reconfiguration. Each is published to a free ephemeral host port
@@ -40,6 +43,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --project-dir)    PROJECT_DIR="$2";    shift 2 ;;
     --port)           PORT="$2";           shift 2 ;;
+    --cpus)           CPUS="$2";           shift 2 ;;
+    --memory)         MEMORY="$2";         shift 2 ;;
     --node-version)   NODE_VERSION="$2";   shift 2 ;;
     --sysbox-version) SYSBOX_VERSION="$2"; shift 2 ;;
     --force)          FORCE=true;          shift   ;;
@@ -55,6 +60,10 @@ Options:
                           standard set (3000 3001 4200 5000 5173 8000 8080
                           8888 9000). Each is published to a free host port
                           Docker picks; run.sh prints the mapping each session.
+  --cpus N                CPU limit for the container (docker run --cpus), e.g.
+                          2 or 1.5. Default: unset (no cap).
+  --memory SIZE           Memory limit for the container (docker run --memory),
+                          e.g. 512m or 4g. Default: unset (no cap).
   --node-version VERSION  Node.js major version to install (default: auto-detected)
   --sysbox-version VER    Sysbox CE version to install (default: pinned, checksum-verified)
   --allow-unverified-sysbox  Permit installing a --sysbox-version with no
@@ -68,6 +77,7 @@ Examples:
   ./setup.sh                                    set up current directory
   ./setup.sh --project-dir ~/code/myapp         set up a specific project
   ./setup.sh --port 8080 --node-version 20      custom port and Node version
+  ./setup.sh --cpus 2 --memory 4g               cap container CPU/memory
   ./setup.sh --force --project-dir ~/code/myapp re-run without prompting
 HELP
       exit 0
@@ -103,7 +113,8 @@ declare -A SYSBOX_SHA256=(
 # no repo-pinned hash, fall back to the upstream .sha256 sidecar when published,
 # and warn-and-continue only if there is none.
 verify_checksum() {
-  local file="$1" url="$2" name="${3:-$(basename "$url")}"
+  local file="$1" url="$2"
+  local name="${3:-$(basename "$url")}"
   local actual; actual=$(sha256sum "$file" | awk '{print $1}')
 
   if [[ -n "${SYSBOX_SHA256[$name]:-}" ]]; then
@@ -156,6 +167,21 @@ fi
   || err "Project directory does not exist: $PROJECT_DIR"
 [[ -z "$PORT" || ( "$PORT" =~ ^[0-9]+$ && "$PORT" -ge 1 && "$PORT" -le 65535 ) ]] \
   || err "Invalid port: $PORT (must be 1–65535)"
+CPUS_RE='^([0-9]+(\.[0-9]+)?|\.[0-9]+)$'
+if [[ -n "$CPUS" ]]; then
+  [[ "$CPUS" =~ $CPUS_RE ]] \
+    || err "Invalid --cpus: $CPUS (must be a positive number, e.g. 2 or 1.5)"
+  awk -v c="$CPUS" 'BEGIN { exit !(c > 0) }' \
+    || err "Invalid --cpus: $CPUS (must be greater than 0)"
+fi
+MEMORY_RE='^[0-9]+[bkmgBKMG]?$'
+if [[ -n "$MEMORY" ]]; then
+  [[ "$MEMORY" =~ $MEMORY_RE ]] \
+    || err "Invalid --memory: $MEMORY (must be a positive integer optionally suffixed b/k/m/g, e.g. 512m or 4g)"
+  MEMORY_NUM="${MEMORY%[bkmgBKMG]}"
+  [[ "$MEMORY_NUM" -eq 0 ]] 2>/dev/null \
+    && err "Invalid --memory: $MEMORY (must be greater than 0)"
+fi
 [[ "$PROJECT_NAME" =~ ^[a-zA-Z0-9_.-]+$ ]] \
   || err "Project name '${PROJECT_NAME}' contains characters that are unsafe in JSON/shell. Rename the directory."
 
@@ -282,6 +308,19 @@ CONTAINER_DIR="${BROKER_STORE}/container"
 CLAUDE_HOME_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/claude-home"
 if [[ "$FILES_ONLY" == false ]]; then
   mkdir -p "${CLAUDE_HOME_STORE}"
+fi
+
+# ── 3d-i. Shared npm cache (host-only, global — not scoped per project) ──────
+# npm's cache dir for the root user (remoteUser is root; the Dockerfile installs
+# Node + runs `npm install -g @anthropic-ai/claude-code`, and postCreateCommand
+# runs `npm install`). Shared across every project, exactly like
+# CLAUDE_HOME_STORE above, so a package fetched once is cached for every other
+# project too. npm verifies each cached tarball's integrity hash before reuse,
+# so cross-project sharing is not a poisoning vector — only a disk-growth
+# consideration, same as the other global stores here.
+NPM_CACHE_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/npm-cache"
+if [[ "$FILES_ONLY" == false ]]; then
+  mkdir -p "${NPM_CACHE_STORE}"
 fi
 
 # ── 3e. Host-authored methods, mounted read-only (see README "Session isolation")
@@ -583,6 +622,13 @@ if [[ -r "$MTU_CONF" ]] && ! grep -qx 1500 "$MTU_CONF"; then
   NET_RUNARGS_JSON=$(printf ',\n    "--network=%s"' "$AGENT_NET_NAME")
 fi
 
+# Optional static resource caps baked into runArgs (docker run --cpus/--memory).
+# Unset (default) = no cap — completely unlimited, matching today's behavior.
+CPUS_RUNARGS_JSON=""
+[[ -n "$CPUS" ]] && CPUS_RUNARGS_JSON=$(printf ',\n    "--cpus=%s"' "$CPUS")
+MEMORY_RUNARGS_JSON=""
+[[ -n "$MEMORY" ]] && MEMORY_RUNARGS_JSON=$(printf ',\n    "--memory=%s"' "$MEMORY")
+
 cat > "${CONTAINER_DIR}/devcontainer.json" <<EOF
 {
 ${GIT_ENV_JSON}
@@ -596,11 +642,12 @@ ${GIT_ENV_JSON}
     }
   },
   "runArgs": [
-    "--runtime=sysbox-runc"${DNS_RUNARGS_JSON}${NET_RUNARGS_JSON}
+    "--runtime=sysbox-runc"${DNS_RUNARGS_JSON}${NET_RUNARGS_JSON}${CPUS_RUNARGS_JSON}${MEMORY_RUNARGS_JSON}
   ],
   "mounts": [
     "source=${VOLUME_NAME},target=/var/lib/docker,type=volume",
     "source=${CLAUDE_HOME_STORE},target=/root/.claude,type=bind,consistency=cached",
+    "source=${NPM_CACHE_STORE},target=/root/.npm,type=bind,consistency=cached",
     "source=${BROKER_STORE}/mitmproxy,target=/usr/local/share/cdev-ca,type=bind,readonly=true"${METHOD_MOUNTS_JSON}
   ],
   "appPort": [

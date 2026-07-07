@@ -74,6 +74,10 @@ check "devcontainer.json is valid JSON with expected content" node -e '
   const claudeHomeSource = claudeHomeMount.match(/^source=([^,]+),/)[1];
   assert(claudeHomeSource !== process.env.HOME + "/.claude",
     "the real host ~/.claude must NOT be the source of the /root/.claude mount");
+  const npmCacheMount = c.mounts.find(m => /target=\/root\/\.npm,/.test(m) && !m.includes("readonly"));
+  assert(npmCacheMount, "writable /root/.npm cache mount missing");
+  assert(npmCacheMount.includes("claude-devcontainer/npm-cache"),
+    "/root/.npm must mount the global npm-cache store, not something else");
   assert(c.postStartCommand === "/usr/local/bin/cdev-start",
     "postStartCommand must be the baked-in path, not a workspace file");
   assert(!("forwardPorts" in c), "forwardPorts should not be used (CLI ignores it)");
@@ -167,6 +171,17 @@ checkf "plain 1500 MTU does not add a --network runArg" \
   grep -q -- '--network=cdev-net-' "$DC/devcontainer.json"
 rm -f "$MTU_CONF"
 
+# ── 2c3. Resource caps (--cpus / --memory runArgs) ───────────────────────────
+section "resource caps (--cpus / --memory)"
+
+./setup.sh --files-only --force --node-version 22 --cpus 2 --memory 4g --project-dir "$PROJ" >/dev/null 2>&1
+check "explicit --cpus baked into runArgs"   grep -q '"--cpus=2"' "$DC/devcontainer.json"
+check "explicit --memory baked into runArgs" grep -q '"--memory=4g"' "$DC/devcontainer.json"
+
+./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+checkf "no --cpus cap by default"   grep -q -- '--cpus=' "$DC/devcontainer.json"
+checkf "no --memory cap by default" grep -q -- '--memory=' "$DC/devcontainer.json"
+
 # ── 2b. Build-dependency pinning (reproducible images) ───────────────────────
 section "build dependency pinning"
 
@@ -229,6 +244,18 @@ checkf "rejects invalid port" \
   ./setup.sh --files-only --force --port 99999 --project-dir "$PROJ"
 checkf "rejects invalid node version" \
   ./setup.sh --files-only --force --node-version abc --project-dir "$PROJ"
+checkf "rejects invalid --cpus (non-numeric)" \
+  ./setup.sh --files-only --force --cpus abc --project-dir "$PROJ"
+checkf "rejects invalid --cpus (negative)" \
+  ./setup.sh --files-only --force --cpus -1 --project-dir "$PROJ"
+checkf "rejects invalid --cpus (zero)" \
+  ./setup.sh --files-only --force --cpus 0 --project-dir "$PROJ"
+checkf "rejects invalid --memory (bad suffix)" \
+  ./setup.sh --files-only --force --memory 4gb --project-dir "$PROJ"
+checkf "rejects invalid --memory (non-numeric)" \
+  ./setup.sh --files-only --force --memory abc --project-dir "$PROJ"
+checkf "rejects invalid --memory (zero)" \
+  ./setup.sh --files-only --force --memory 0 --project-dir "$PROJ"
 
 # ── 5. git-guard: push blocked (incl. --no-verify), everything else passes ───
 section "git-guard"

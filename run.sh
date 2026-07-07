@@ -19,7 +19,13 @@ set -euo pipefail
 
 # ── Pinned CLI version ────────────────────────────────────────────────────────
 # Bump after testing: npm info @devcontainers/cli version
-DEVCONTAINER_CLI_VERSION="0.75.0"
+# Must stay >=0.80.2 on Docker 29+: earlier CLI versions check `docker events`
+# JSON for a `status` field, which Docker 29 dropped in favor of `Action` —
+# without the fix, `up`/`rebuild` hang forever after "Container started" with
+# zero output (github.com/devcontainers/cli#1102, fixed in 0.80.2). Pinned to
+# 0.86.1, not the current 0.87.0+, because 0.87.0 turned on lockfile writes
+# (devcontainer-lock.json in the project dir) by default.
+DEVCONTAINER_CLI_VERSION="0.86.1"
 
 # ── Update-check config ───────────────────────────────────────────────────────
 UPDATE_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/claude-devcontainer"
@@ -640,7 +646,8 @@ agent_net_up
 LOG_DIR="$(broker_store_dir)/logs"
 mkdir -p "$LOG_DIR"
 # ponytail: keep the last 5 up-logs, drop older ones
-ls -t "$LOG_DIR"/up-*.log 2>/dev/null | tail -n +6 | xargs -r rm -f || true
+find "$LOG_DIR" -maxdepth 1 -name 'up-*.log' -printf '%T@ %p\n' 2>/dev/null \
+  | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -f || true
 UP_LOG="${LOG_DIR}/up-$(date +%Y%m%d-%H%M%S).log"
 info "Starting devcontainer (building image on first run — this may take a few minutes)..."
 info "Logs: ${UP_LOG}"

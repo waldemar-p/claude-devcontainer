@@ -17,7 +17,7 @@ Inside the container, Claude runs with all permission prompts bypassed, as conta
 
 | File | Role |
 |------|------|
-| `devcontainer.json` | Container config: Sysbox runtime, mounts, published ports, git identity |
+| `devcontainer.json` | Container config: Sysbox runtime, mounts, published ports, resource caps, git identity |
 | `Dockerfile` | Ubuntu 24.04 + Docker CE + Node.js + Claude Code + dev tools (ripgrep, jq, less) |
 | `start-docker.sh` | Baked into the image as `/usr/local/bin/cdev-start`; runs on every container start: trusts the broker CA, hardens `.git`, starts the inner Docker daemon |
 | `git-guard.sh` | Installed as `/usr/local/bin/git` in the image — blocks `git push` (see below) |
@@ -134,6 +134,20 @@ packets instead of failing fast (symptom: Claude replies once, then hangs on the
 container its own Docker network pinned to that MTU (`run.sh` creates it); a plain 1500 is a
 no-op — the container stays on Docker's default bridge.
 
+## Resource caps
+
+By default the container has **no CPU or memory limit** — it can use as much of the host as any
+other process. Pass `--cpus N` / `--memory SIZE` to `setup.sh` (or `cdev-setup`) to bake static
+`docker run --cpus=N` / `--memory=SIZE` caps into the container definition, e.g.:
+
+```bash
+cdev-setup --cpus 2 --memory 4g --project-dir ~/code/myapp
+```
+
+Like `--dns` and MTU's `--network`, these are `runArgs` — they only apply when the container is
+*created*. Re-run `cdev-setup` then `cdev-rebuild` to change or remove a cap on an existing
+container.
+
 ## Commands
 
 | Command | Description |
@@ -179,6 +193,8 @@ All commands accept the flags of the underlying scripts.
 |------|-------------|
 | `--project-dir DIR` | Target project (default: current directory) |
 | `--port PORT` | Publish one extra container port on top of the [standard set](#accessing-your-dev-server) (to a free host port Docker picks) |
+| `--cpus N` | CPU limit for the container (`docker run --cpus`), e.g. `2` or `1.5` (default: unset — no cap) |
+| `--memory SIZE` | Memory limit for the container (`docker run --memory`), e.g. `512m` or `4g` (default: unset — no cap) |
 | `--node-version N` | Node.js major version (default: auto-detected from host) |
 | `--sysbox-version X.Y.Z` | Sysbox CE version (default: pinned, checksum-verified) |
 | `--allow-unverified-sysbox` | Permit installing a `--sysbox-version` with no repo-pinned or upstream checksum (default: refuse) |
@@ -313,9 +329,11 @@ On first run each day, three checks run in parallel:
 
 If updates are found, a notice is printed before the session opens. Run `cdev-rebuild` to apply a Claude Code update.
 
-## Named volumes
+## Named volumes & shared caches
 
 Each project gets a dedicated Docker volume for its inner image cache, named `<project>-<path-hash>-docker-data`. The hash disambiguates projects that share the same directory basename. Volumes persist across container rebuilds.
+
+A separate **global** npm cache (`~/.config/claude-devcontainer/npm-cache`, mounted read-write at `/root/.npm`) is shared across *every* project — not per-project like the volume above — so a package downloaded once is cached for all of them. npm verifies each cached package's integrity hash before reuse, so sharing it is safe; the only cost is disk space.
 
 ## Testing
 
