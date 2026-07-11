@@ -100,6 +100,11 @@ writes into `plugins/cache`/`plugins/data` at runtime, which a read-only mount w
 Static at container creation like the DNS/broker-CA mounts — `cdev-rebuild` after adding a
 method dir on the host for the first time.
 
+Some skill managers store skill content in `~/.agents/skills` and leave only a relative
+symlink (`../../.agents/skills/<name>`) under `~/.claude/skills`. `setup.sh` also mounts
+`~/.agents/skills` read-only at the same container path (`/root/.agents/skills`), only if
+present, so those symlinks resolve inside the container instead of dangling.
+
 ## Startup progress & the "is it stuck?" probe
 
 `run.sh` streams `devcontainer up` to a per-run log (line-buffered via `stdbuf`) and shows a

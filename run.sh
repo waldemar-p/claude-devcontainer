@@ -13,6 +13,7 @@
 #   ./run.sh --project-dir ~/code/myapp  # explicit project directory
 #   ./run.sh --shell                      # open bash instead of claude
 #   ./run.sh --rebuild                    # rebuild the image, then open claude
+#   ./run.sh --rebuild --regen-config     # rewrite container definition, then rebuild
 #   ./run.sh --stop                       # stop the running container
 #   ./run.sh --help                       # show this message
 set -euo pipefail
@@ -41,6 +42,7 @@ OPEN_LOGOUT=false
 OPEN_REBUILD=false
 OPEN_BROKER_IMPORT=false
 OPEN_BROKER_RESTORE=false
+OPEN_REGEN_CONFIG=false
 FORCE=false
 NO_BROKER_PROMPT="${CDEV_NO_BROKER_PROMPT:-false}"
 
@@ -60,6 +62,7 @@ while [[ $# -gt 0 ]]; do
     --rebuild)         OPEN_REBUILD=true;        shift ;;
     --broker-import)   OPEN_BROKER_IMPORT=true;  shift ;;
     --broker-restore)  OPEN_BROKER_RESTORE=true; shift ;;
+    --regen-config)    OPEN_REGEN_CONFIG=true;   shift ;;
     --force)           FORCE=true;               shift ;;
     --no-broker-prompt) NO_BROKER_PROMPT=true;   shift ;;
     --help)
@@ -76,6 +79,10 @@ Options:
                       per variable what to broker (real values move to a host-only
                       store; .env is rewritten to placeholders)
   --broker-restore    Restore this project's secret store from its backup copy
+  --regen-config      Rewrite this project's container definition (setup.sh --force
+                      --files-only) before starting/rebuilding, e.g. to pick up a
+                      setup.sh template change. Re-specify --port/--cpus/--memory if
+                      you'd previously customized them — they aren't persisted.
   --force             Skip confirmation prompts (--broker-restore)
   --no-broker-prompt  Don't auto-launch the secret wizard on unhandled .env vars
   --help              Show this message
@@ -90,6 +97,7 @@ Examples:
   ./run.sh --project-dir ~/code/myapp    open Claude in a specific project
   ./run.sh --shell                       open a bash session instead
   ./run.sh --rebuild                     rebuild image then open Claude
+  ./run.sh --rebuild --regen-config      rewrite container definition, then rebuild
   ./run.sh --stop                        stop the running container
   ./run.sh --logout                      log every devcontainer out of Claude
 HELP
@@ -544,6 +552,18 @@ fi
 # ── 2. Continue preflight for start/exec modes ────────────────────────────────
 
 CONTAINER_CFG="$(container_cfg)"
+
+# --regen-config rewrites the container definition from the current setup.sh
+# templates (e.g. to pick up a new mount) without touching Sysbox/Docker-daemon
+# DNS/etc. — --files-only skips all of that host-level work, so this is just a
+# file rewrite. Does NOT restore --port/--cpus/--memory: those are one-shot
+# setup.sh args, never persisted, so a prior customization needs re-specifying.
+if [[ "$OPEN_REGEN_CONFIG" == true ]]; then
+  info "Regenerating container definition (--regen-config)..."
+  "${SCRIPT_DIR}/setup.sh" --force --files-only --project-dir "$PROJECT_DIR" \
+    || err "setup.sh --force --files-only failed — see output above."
+fi
+
 [[ -f "$CONTAINER_CFG" ]] \
   || err "No host-owned container definition found for $PROJECT_DIR
 (expected: $CONTAINER_CFG)

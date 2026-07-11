@@ -287,9 +287,7 @@ AGENT_NET_NAME="cdev-net-${PROJECT_NAME}-${VOLUME_SUFFIX}"
 # HTTPS credential injection. Created empty here; populated by `cdev-broker`
 # and the broker's first run. Never holds anything if the broker is unused.
 BROKER_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/${PROJECT_NAME}-${VOLUME_SUFFIX}"
-if [[ "$FILES_ONLY" == false ]]; then
-  mkdir -p "${BROKER_STORE}/mitmproxy"
-fi
+mkdir -p "${BROKER_STORE}/mitmproxy"
 
 # ── 3c-i. Host-owned container definition (must match run.sh container_dir) ────
 # The devcontainer.json, Dockerfile and the scripts baked into the image live
@@ -306,9 +304,7 @@ CONTAINER_DIR="${BROKER_STORE}/container"
 # /root/.claude. Shared across every project so you log in once. Decoupled from
 # the host's own OAuth grant — its token refresh / logout never touches the host's.
 CLAUDE_HOME_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/claude-home"
-if [[ "$FILES_ONLY" == false ]]; then
-  mkdir -p "${CLAUDE_HOME_STORE}"
-fi
+mkdir -p "${CLAUDE_HOME_STORE}"
 
 # ── 3d-i. Shared npm cache (host-only, global — not scoped per project) ──────
 # npm's cache dir for the root user (remoteUser is root; the Dockerfile installs
@@ -319,9 +315,7 @@ fi
 # so cross-project sharing is not a poisoning vector — only a disk-growth
 # consideration, same as the other global stores here.
 NPM_CACHE_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/npm-cache"
-if [[ "$FILES_ONLY" == false ]]; then
-  mkdir -p "${NPM_CACHE_STORE}"
-fi
+mkdir -p "${NPM_CACHE_STORE}"
 
 # ── 3e. Host-authored methods, mounted read-only (see README "Session isolation")
 # Named exception to "host ~/.claude never enters the container": these five
@@ -338,6 +332,17 @@ for _d in "${CLAUDE_METHOD_DIRS[@]}"; do
   METHOD_MOUNTS_JSON+=$(printf ',\n    "source=%s/%s,target=/root/.claude/%s,type=bind,readonly=true"' \
     "${HOST_CLAUDE}" "${_d}" "${_d}")
 done
+
+# Some skill managers store skill content in ~/.agents/skills and leave only a
+# relative symlink (../../.agents/skills/<name>) under ~/.claude/skills. Mount
+# the same host path at the same container path so those symlinks still
+# resolve — otherwise they're dangling inside the container (~/.agents is
+# never mounted anywhere else).
+HOST_AGENTS_SKILLS="${HOME}/.agents/skills"
+if [[ -d "${HOST_AGENTS_SKILLS}" ]]; then
+  METHOD_MOUNTS_JSON+=$(printf ',\n    "source=%s,target=/root/.agents/skills,type=bind,readonly=true"' \
+    "${HOST_AGENTS_SKILLS}")
+fi
 
 info "Project : $PROJECT_NAME  ($PROJECT_DIR)"
 if [[ "$FILES_ONLY" == false ]]; then

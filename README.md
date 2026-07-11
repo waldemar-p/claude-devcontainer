@@ -146,7 +146,8 @@ cdev-setup --cpus 2 --memory 4g --project-dir ~/code/myapp
 
 Like `--dns` and MTU's `--network`, these are `runArgs` — they only apply when the container is
 *created*. Re-run `cdev-setup` then `cdev-rebuild` to change or remove a cap on an existing
-container.
+container — or `cdev-rebuild --regen-config` to do both in one step (re-specify `--cpus`/
+`--memory`/`--port` if you want to keep a prior customization; they aren't persisted).
 
 ## Commands
 
@@ -176,6 +177,7 @@ All commands accept the flags of the underlying scripts.
 | `--rebuild` | Rebuild the image before starting |
 | `--broker-import` | Run the secret wizard over this project's `.env` |
 | `--broker-restore` | Restore this project's secret store from its host backup |
+| `--regen-config` | Rewrite the container definition (`setup.sh --force --files-only`) before starting/rebuilding |
 | `--force` | Skip confirmation prompts (e.g. `--broker-restore`) |
 | `--no-broker-prompt` | Don't auto-launch the secret wizard for unhandled `.env` vars |
 | `--help` | Show usage |
