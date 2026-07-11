@@ -783,6 +783,15 @@ fi
 CDEV_PORT_ARGS=()
 [[ -n "$CDEV_PORTS" ]] && CDEV_PORT_ARGS=(--remote-env "CDEV_PORTS=${CDEV_PORTS}")
 
+# devcontainer exec starts a fresh process env, not the host shell's — without
+# forwarding these the container falls back to the base image's profile
+# defaults (e.g. TERM=xterm, no COLORTERM), so Claude Code's TUI can't detect
+# truecolor support and renders things like the text-selection highlight in a
+# color indistinguishable from the background.
+TERM_ARGS=()
+[[ -n "${TERM:-}" ]] && TERM_ARGS+=(--remote-env "TERM=${TERM}")
+[[ -n "${COLORTERM:-}" ]] && TERM_ARGS+=(--remote-env "COLORTERM=${COLORTERM}")
+
 # Attach the agent to the broker network and collect proxy/CA env for the session.
 broker_connect
 
@@ -831,7 +840,7 @@ fi
 if [[ "$OPEN_SHELL" == true ]]; then
   info "Opening bash session inside container..."
   devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" \
-    "${BROKER_ENV_ARGS[@]}" "${CDEV_PORT_ARGS[@]}" -- bash -l
+    "${BROKER_ENV_ARGS[@]}" "${CDEV_PORT_ARGS[@]}" "${TERM_ARGS[@]}" -- bash -l
 else
   # Stage parsed .env variables in the container (root-only file, via stdin).
   if (( ENV_COUNT > 0 )); then
@@ -869,7 +878,7 @@ else
   # the host's grant. Use `cdev-logout` to revoke the container's login.
   devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" \
     --remote-env IS_SANDBOX=1 \
-    "${BROKER_ENV_ARGS[@]}" "${CDEV_PORT_ARGS[@]}" \
+    "${BROKER_ENV_ARGS[@]}" "${CDEV_PORT_ARGS[@]}" "${TERM_ARGS[@]}" \
     -- bash -ic 'if [ -f /root/.cdev-env ]; then set -a; . /root/.cdev-env; set +a; rm -f /root/.cdev-env; fi; claude'
   info "Session closed — container login preserved (host untouched)."
 fi

@@ -105,6 +105,9 @@ symlink (`../../.agents/skills/<name>`) under `~/.claude/skills`. `setup.sh` als
 `~/.agents/skills` read-only at the same container path (`/root/.agents/skills`), only if
 present, so those symlinks resolve inside the container instead of dangling.
 
+`~/.claude/keybindings.json` is a single file, not a `CLAUDE_METHOD_DIRS` directory, so it gets
+its own read-only file mount (same only-if-present, `cdev-rebuild`-to-pick-up-changes rules).
+
 ## Startup progress & the "is it stuck?" probe
 
 `run.sh` streams `devcontainer up` to a per-run log (line-buffered via `stdbuf`) and shows a

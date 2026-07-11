@@ -344,6 +344,14 @@ if [[ -d "${HOST_AGENTS_SKILLS}" ]]; then
     "${HOST_AGENTS_SKILLS}")
 fi
 
+# keybindings.json is a single file, not one of CLAUDE_METHOD_DIRS above — mount
+# it the same read-only way so host keybinding customizations apply in the
+# container too.
+if [[ -f "${HOST_CLAUDE}/keybindings.json" ]]; then
+  METHOD_MOUNTS_JSON+=$(printf ',\n    "source=%s/keybindings.json,target=/root/.claude/keybindings.json,type=bind,readonly=true"' \
+    "${HOST_CLAUDE}")
+fi
+
 info "Project : $PROJECT_NAME  ($PROJECT_DIR)"
 if [[ "$FILES_ONLY" == false ]]; then
   info "Distro  : $DISTRO_ID ($PKG_FAMILY, $ARCH_RAW)"
