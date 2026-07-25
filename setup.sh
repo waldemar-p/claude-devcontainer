@@ -317,6 +317,14 @@ mkdir -p "${CLAUDE_HOME_STORE}"
 NPM_CACHE_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/npm-cache"
 mkdir -p "${NPM_CACHE_STORE}"
 
+# ── 3d-ii. Shared Playwright browser cache (host-only, global) ───────────────
+# The Playwright MCP server downloads Chromium on first use into
+# ~/.cache/ms-playwright. Same sharing rationale as NPM_CACHE_STORE: mounted
+# read-write so the download happens once and every project/container reuses
+# it afterward instead of re-fetching on every rebuild.
+PLAYWRIGHT_CACHE_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/playwright-cache"
+mkdir -p "${PLAYWRIGHT_CACHE_STORE}"
+
 # ── 3e. Host-authored methods, mounted read-only (see README "Session isolation")
 # Named exception to "host ~/.claude never enters the container": these five
 # dirs only, one at a time, read-only, never the ~/.claude root — so auth/
@@ -661,6 +669,7 @@ ${GIT_ENV_JSON}
     "source=${VOLUME_NAME},target=/var/lib/docker,type=volume",
     "source=${CLAUDE_HOME_STORE},target=/root/.claude,type=bind,consistency=cached",
     "source=${NPM_CACHE_STORE},target=/root/.npm,type=bind,consistency=cached",
+    "source=${PLAYWRIGHT_CACHE_STORE},target=/root/.cache/ms-playwright,type=bind,consistency=cached",
     "source=${BROKER_STORE}/mitmproxy,target=/usr/local/share/cdev-ca,type=bind,readonly=true"${METHOD_MOUNTS_JSON}
   ],
   "appPort": [
@@ -691,6 +700,11 @@ ENV IS_SANDBOX=1
 # other container (same or different project) already logged in — using this
 # store's OWN grant, never the host's ~/.claude (which is never mounted).
 ENV CLAUDE_CONFIG_DIR=/root/.claude
+# Claude Code's own auto-updater self-modifies the global npm install at
+# runtime, defeating the version pin above (reproducible images) and — if a
+# container is killed mid-update — corrupting the install (bin/claude.exe left
+# as the pre-postinstall stub, /usr/bin/claude symlink gone). Disable it.
+ENV DISABLE_AUTOUPDATER=1
 
 # ── System tools + Docker CE ──────────────────────────────────────────────────
 RUN apt-get update && apt-get install -y ca-certificates curl gnupg lsb-release git \
@@ -721,6 +735,13 @@ RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
        https://deb.nodesource.com/node_${NODE_VERSION}.x nodistro main" \
        > /etc/apt/sources.list.d/nodesource.list \
   && apt-get update && apt-get install -y nodejs \
+  && rm -rf /var/lib/apt/lists/*
+
+# ── Playwright system deps (for the Playwright MCP server) ────────────────────
+# OS-level libraries Chromium needs (fonts, gtk, nss, …) only — not the browser
+# binary itself, which downloads lazily on first use into ~/.cache/ms-playwright,
+# a bind-mounted host cache (PLAYWRIGHT_CACHE_STORE) so it survives rebuilds.
+RUN npx -y playwright@latest install-deps chromium \
   && rm -rf /var/lib/apt/lists/*
 
 # ── Claude Code CLI (version pinned via build arg for reproducible images) ────
@@ -954,6 +975,24 @@ if [[ -f "$GITIGNORE" ]]; then
   ensure_ignored '.env' '^\.env$'
 else
   warn "No .gitignore in ${PROJECT_DIR} — make sure .env is not committed."
+fi
+
+# ── 8c. Keep container-created files editable on the host ────────────────────
+# Sysbox mounts the workspace as an idmapped bind whose map is the identity
+# across the container userns (on-disk uid N ↔ container uid N), so the session
+# — which runs as container root, see remoteUser above — creates files owned by
+# real host root. A default POSIX ACL granting the invoking user rwX makes every
+# such file writable on the host anyway, and is inherited by container-created
+# subdirectories, so it keeps applying as the tree grows. A default ACL also
+# overrides the creating process's umask, so the container needs no umask
+# change. The -m pass covers files that already exist.
+_acl_user=$(id -un)
+if setfacl -R -m "u:${_acl_user}:rwX" -d -m "u:${_acl_user}:rwX" "$PROJECT_DIR" 2>/dev/null; then
+  info "Default ACL set — files the container creates stay editable by ${_acl_user}."
+else
+  warn "Could not set ACLs on ${PROJECT_DIR} (no setfacl, or the filesystem lacks"
+  warn "  ACL support) — files created inside the container will be owned by root"
+  warn "  on the host and need 'sudo chown' before you can edit them."
 fi
 
 # ── 9. Summary ────────────────────────────────────────────────────────────────

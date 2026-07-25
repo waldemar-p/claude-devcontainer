@@ -93,6 +93,8 @@ check "Dockerfile sets IS_SANDBOX and installs guard" \
   bash -c 'grep -q "ENV IS_SANDBOX=1" "$1" && grep -q "COPY git-guard.sh /usr/local/bin/git" "$1"' _ "$DC/Dockerfile"
 check "Dockerfile sets CLAUDE_CONFIG_DIR to the shared /root/.claude mount" \
   grep -q 'ENV CLAUDE_CONFIG_DIR=/root/.claude' "$DC/Dockerfile"
+check "Dockerfile disables the Claude Code auto-updater" \
+  grep -q 'ENV DISABLE_AUTOUPDATER=1' "$DC/Dockerfile"
 check "Dockerfile bakes start-docker.sh into the image" \
   grep -q 'COPY start-docker.sh /usr/local/bin/cdev-start' "$DC/Dockerfile"
 check "devcontainer.json mounts broker CA dir" \
@@ -233,6 +235,26 @@ PROJ2="$TMP/no-gitignore"
 mkdir -p "$PROJ2"
 ./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ2" >/dev/null 2>&1
 check "does not create a .gitignore" test ! -e "$PROJ2/.gitignore"
+
+# ── 3b. Host-editable ACL on the project dir ─────────────────────────────────
+# The session runs as container root and Sysbox's idmapped workspace mount is
+# the identity across the userns, so without this ACL the files it creates are
+# owned by root on the host. The default entry is what makes new files editable.
+section "project-dir ACL"
+
+if command -v setfacl >/dev/null 2>&1 \
+   && setfacl -m "u:$(id -un):rwX" "$TMP" 2>/dev/null; then
+  ACL=$(getfacl -pE "$PROJ" 2>/dev/null)
+  check "grants the invoking user rwx"      grep -qx "user:$(id -un):rwx" <<<"$ACL"
+  check "sets an inherited default entry"   grep -qx "default:user:$(id -un):rwx" <<<"$ACL"
+  # Files created after setup inherit it — that is the case the fix exists for.
+  : > "$PROJ/acl-inherit-probe"
+  check "new files inherit the user entry" \
+    grep -qx "user:$(id -un):rwx" <<<"$(getfacl -pE "$PROJ/acl-inherit-probe" 2>/dev/null)"
+  rm -f "$PROJ/acl-inherit-probe"
+else
+  echo "  skip ACL tests (no setfacl, or $TMP has no ACL support)"
+fi
 
 # ── 4. Input validation ───────────────────────────────────────────────────────
 section "Input validation"

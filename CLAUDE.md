@@ -108,6 +108,25 @@ present, so those symlinks resolve inside the container instead of dangling.
 `~/.claude/keybindings.json` is a single file, not a `CLAUDE_METHOD_DIRS` directory, so it gets
 its own read-only file mount (same only-if-present, `cdev-rebuild`-to-pick-up-changes rules).
 
+## Workspace file ownership on the host
+
+Sysbox mounts the workspace as an **idmapped** bind whose map is the identity across the
+container userns — on-disk uid N is container uid N, in both directions (check with
+`findmnt` / `/proc/self/mountinfo` inside the container; the `idmapped` flag is on the
+`/workspaces/<project>` line). The session runs as container root (`remoteUser: "root"`), so
+every file it creates lands on the host owned by **real host root**, and the host user cannot
+edit it.
+
+`setup.sh` therefore sets a **default POSIX ACL** on the project dir granting the invoking user
+`rwX` (section 8c), which container-created files and subdirectories inherit as the tree grows,
+so they stay host-editable. A default ACL overrides the creating process's umask, so the
+container needs no umask change; the non-default `-m` pass covers files that already exist.
+Ownership itself stays root — `chmod`/`chown` by the host user still fail; editing, deleting
+and git do not. A filesystem without ACL support (or a missing `setfacl`) warns and continues.
+
+Re-running `setup.sh` re-applies it; files created before the first ACL run need a one-time
+`sudo chown`.
+
 ## Startup progress & the "is it stuck?" probe
 
 `run.sh` streams `devcontainer up` to a per-run log (line-buffered via `stdbuf`) and shows a
