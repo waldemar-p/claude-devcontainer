@@ -108,6 +108,16 @@ present, so those symlinks resolve inside the container instead of dangling.
 `~/.claude/keybindings.json` is a single file, not a `CLAUDE_METHOD_DIRS` directory, so it gets
 its own read-only file mount (same only-if-present, `cdev-rebuild`-to-pick-up-changes rules).
 
+## Host status line
+
+`run.sh` copies the host `settings.json`, whose `statusLine.command` is an absolute **host**
+path (e.g. claude-statusbar's `~/.local/bin/cs render`), so that path has to exist in the
+container or the bar renders nothing. `setup.sh` reads the command's first token and mounts
+that binary read-only at the identical path inside the container. Only tokens resolving under
+`$HOME` are mounted — a system path (`/usr/bin/env`, `bash -c …`) would shadow a binary the
+image already provides. Same only-if-present, `cdev-rebuild`-to-pick-up-changes rules as the
+method mounts.
+
 ## Workspace file ownership on the host
 
 Sysbox mounts the workspace as an **idmapped** bind whose map is the identity across the

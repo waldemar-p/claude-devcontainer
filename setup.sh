@@ -360,6 +360,29 @@ if [[ -f "${HOST_CLAUDE}/keybindings.json" ]]; then
     "${HOST_CLAUDE}")
 fi
 
+# The host status line (e.g. claude-statusbar's `cs`) is a host binary that the
+# copied settings.json names by absolute path, so the container needs that exact
+# path to exist — mount the binary read-only at the same path it has on the host.
+# Only paths under $HOME qualify: a system path (`bash -c …`, /usr/bin/…) would
+# shadow a binary the image already provides.
+if [[ -f "${HOST_CLAUDE}/settings.json" ]] && command -v node >/dev/null 2>&1; then
+  HOST_STATUSLINE_BIN=$(node -e '
+    const fs = require("fs");
+    const [src, home] = process.argv.slice(1);
+    try {
+      const s = JSON.parse(fs.readFileSync(src, "utf8")).statusLine || {};
+      if (s.type !== "command" || typeof s.command !== "string") process.exit(0);
+      let bin = s.command.trim().split(/\s+/)[0].replace(/^["'"'"']|["'"'"']$/g, "");
+      if (bin.startsWith("~/")) bin = home + bin.slice(1);
+      if (bin.startsWith(home + "/")) process.stdout.write(bin);
+    } catch {}
+  ' "${HOST_CLAUDE}/settings.json" "$HOME" 2>/dev/null) || HOST_STATUSLINE_BIN=""
+  if [[ -n "$HOST_STATUSLINE_BIN" && -x "$HOST_STATUSLINE_BIN" && -f "$HOST_STATUSLINE_BIN" ]]; then
+    METHOD_MOUNTS_JSON+=$(printf ',\n    "source=%s,target=%s,type=bind,readonly=true"' \
+      "$HOST_STATUSLINE_BIN" "$HOST_STATUSLINE_BIN")
+  fi
+fi
+
 info "Project : $PROJECT_NAME  ($PROJECT_DIR)"
 if [[ "$FILES_ONLY" == false ]]; then
   info "Distro  : $DISTRO_ID ($PKG_FAMILY, $ARCH_RAW)"

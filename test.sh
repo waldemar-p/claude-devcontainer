@@ -135,6 +135,27 @@ checkf "host .claude.json never mounted"    grep -q 'target=/root/.claude/\.clau
 checkf "host .credentials.json never mounted" grep -q 'target=/root/.claude/\.credentials\.json' "$DC/devcontainer.json"
 checkf "host projects/ never mounted"       grep -q 'target=/root/.claude/projects'          "$DC/devcontainer.json"
 
+# ── 2d-ii. Host status-line binary mounted read-only at its host path ─────────
+section "host status line (read-only mount)"
+
+FAKEHOME="$TMP/fakehome"
+mkdir -p "$FAKEHOME/bin" "$METHC"
+printf '#!/bin/sh\necho bar\n' > "$FAKEHOME/bin/cs"; chmod +x "$FAKEHOME/bin/cs"
+printf '{"statusLine":{"type":"command","command":"%s/bin/cs render"}}\n' "$FAKEHOME" \
+  > "$METHC/settings.json"
+HOME="$FAKEHOME" HOST_CLAUDE="$METHC" ./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+check "status-line binary mounted at its host path" \
+  grep -qF "source=$FAKEHOME/bin/cs,target=$FAKEHOME/bin/cs,type=bind,readonly=true" "$DC/devcontainer.json"
+
+# A system command (or a missing binary) is never mounted — it would shadow the
+# image's own binary.
+printf '{"statusLine":{"type":"command","command":"/usr/bin/env cs render"}}\n' > "$METHC/settings.json"
+HOME="$FAKEHOME" HOST_CLAUDE="$METHC" ./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+checkf "status line outside \$HOME not mounted" grep -q '/usr/bin/env' "$DC/devcontainer.json"
+check "devcontainer.json still valid JSON after status-line pass" node -e \
+  'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$DC/devcontainer.json"
+rm -f "$METHC/settings.json"
+
 # ── 2c. Container DNS pinning ────────────────────────────────────────────────
 # A saved dns.conf is baked into runArgs as --dns; IPv6/link-local/loopback are
 # dropped so the container never inherits a poisoned host resolv.conf.
