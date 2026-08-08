@@ -222,9 +222,13 @@ checkf "Dockerfile does not pipe the NodeSource setup script into bash" \
 # ── 2c. Sysbox download is checksum-pinned (not "always latest") ──────────────
 section "Sysbox checksum pinning"
 
-check "default Sysbox version is pinned"   grep -q 'SYSBOX_DEFAULT_VERSION="0.6.6"' setup.sh
-check "pinned amd64 checksum present"       grep -q 'sysbox-ce_0.6.6-0.linux_amd64.deb' setup.sh
-check "pinned arm64 checksum present"       grep -q 'sysbox-ce_0.6.6-0.linux_arm64.deb' setup.sh
+SYSBOX_PIN=$(sed -n 's/^SYSBOX_DEFAULT_VERSION="\(.*\)"/\1/p' setup.sh)
+
+check "default Sysbox version is pinned"    test -n "$SYSBOX_PIN"
+check "pinned version clears the Docker 29 floor" \
+  test "$(printf '0.7.1\n%s\n' "$SYSBOX_PIN" | sort -V | head -1)" = "0.7.1"
+check "pinned amd64 checksum present"       grep -q "sysbox-ce_${SYSBOX_PIN}.linux_amd64.deb" setup.sh
+check "pinned arm64 checksum present"       grep -q "sysbox-ce_${SYSBOX_PIN}.linux_arm64.deb" setup.sh
 check "verify_checksum hard-fails on a pinned mismatch" \
   grep -q 'does not match the pinned checksum' setup.sh
 checkf "setup.sh does not auto-fetch the latest Sysbox release" \

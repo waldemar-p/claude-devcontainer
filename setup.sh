@@ -103,8 +103,8 @@ err()     { printf '\e[0;31m[err]\e[0m %s\n' "$*" >&2; exit 1; }
 # committed to this repo is independent of the download path. Update together
 # with SYSBOX_DEFAULT_VERSION.
 declare -A SYSBOX_SHA256=(
-  ["sysbox-ce_0.6.6-0.linux_amd64.deb"]="87cfa5cad97dc5dc1a243d6d88be1393be75b93a517dc1580ecd8a2801c2777a"
-  ["sysbox-ce_0.6.6-0.linux_arm64.deb"]="640014411de589f4e09f8383dc53b3c7785575be13d5573d4addbd597f858d56"
+  ["sysbox-ce_0.7.1.linux_amd64.deb"]="9d6d5484f980d0a17f86c492c1262015c2afb66280bdb97215b79fde6a0261c5"
+  ["sysbox-ce_0.7.1.linux_arm64.deb"]="04ca894ae0b53f0fa54eaacc173ce40363c9a95ea5450f773716a84ef650a69b"
 )
 
 # verify_checksum <file> <url> <artifact-name>
@@ -220,7 +220,10 @@ fi
 # check still notifies when a newer release exists; install it with
 # --sysbox-version (verified via the upstream sidecar if published, else
 # best-effort — see verify_checksum).
-SYSBOX_DEFAULT_VERSION="0.6.6"
+# 0.7.1 is the floor for Docker 29+: earlier Sysbox rejects the `time` namespace
+# Docker 29 puts in the OCI spec, so every container fails to start with
+# `namespace {"time" ""} does not exist` (nestybox/sysbox#1011).
+SYSBOX_DEFAULT_VERSION="0.7.1"
 [[ -n "$SYSBOX_VERSION" ]] || SYSBOX_VERSION="$SYSBOX_DEFAULT_VERSION"
 [[ "$SYSBOX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
   || err "Invalid Sysbox version: $SYSBOX_VERSION (expected x.y.z format)"
@@ -393,9 +396,18 @@ fi
 
 # ── 4. Install Sysbox on the host (skipped if already present) ────────────────
 
+# Releases live on GitHub. Upstream dropped the `-0` build suffix from artifact
+# names in v0.6.7, so probe the current name first and fall back to the older one
+# — that keeps --sysbox-version working across the rename.
 install_sysbox_deb() {
-  local deb="sysbox-ce_${SYSBOX_VERSION}-0.linux_${DEB_ARCH}.deb"
-  local url="https://downloads.nestybox.com/sysbox/releases/v${SYSBOX_VERSION}/${deb}"
+  local base="https://github.com/nestybox/sysbox/releases/download/v${SYSBOX_VERSION}"
+  local deb url=""
+  for deb in "sysbox-ce_${SYSBOX_VERSION}.linux_${DEB_ARCH}.deb" \
+             "sysbox-ce_${SYSBOX_VERSION}-0.linux_${DEB_ARCH}.deb"; do
+    if curl -fsIL -o /dev/null "${base}/${deb}"; then url="${base}/${deb}"; break; fi
+  done
+  [[ -n "$url" ]] \
+    || err "No Sysbox ${SYSBOX_VERSION} .deb for ${DEB_ARCH} published at ${base}"
   local tmp; tmp=$(mktemp --suffix=.deb)
   trap 'rm -f "$tmp"' RETURN
   info "Downloading $deb..."
@@ -407,7 +419,10 @@ install_sysbox_deb() {
 
 install_sysbox_rpm() {
   local rpm="sysbox-ce-${SYSBOX_VERSION}-0.linux.${RPM_ARCH}.rpm"
-  local url="https://downloads.nestybox.com/sysbox/releases/v${SYSBOX_VERSION}/${rpm}"
+  local url="https://github.com/nestybox/sysbox/releases/download/v${SYSBOX_VERSION}/${rpm}"
+  curl -fsIL -o /dev/null "$url" \
+    || err "Sysbox ${SYSBOX_VERSION} publishes .deb packages only — no RPM for ${RPM_ARCH}.
+Build from source: https://github.com/nestybox/sysbox/blob/master/docs/developers-guide/build.md"
   local tmp; tmp=$(mktemp --suffix=.rpm)
   trap 'rm -f "$tmp"' RETURN
   info "Downloading $rpm..."
@@ -437,6 +452,16 @@ install_sysbox_arch() {
   else
     err "No AUR helper found (tried yay, paru). Install one first.
 AUR page: https://aur.archlinux.org/packages/sysbox-ce-bin"
+  fi
+
+  # The AUR package tracks upstream on its own schedule, so it can land a version
+  # below the Docker 29 floor (see SYSBOX_DEFAULT_VERSION).
+  local got
+  got=$(sysbox-runc --version 2>/dev/null | awk '/^\tversion:/{print $2}')
+  if [[ -n "$got" ]] && ! printf '%s\n%s\n' "$SYSBOX_DEFAULT_VERSION" "$got" | sort -VC; then
+    warn "AUR installed Sysbox ${got}, older than the ${SYSBOX_DEFAULT_VERSION} needed for Docker 29+."
+    warn "Containers will fail to start with: namespace {\"time\" \"\"} does not exist"
+    warn "Fix: build sysbox-ce-bin from a PKGBUILD bumped to ${SYSBOX_DEFAULT_VERSION}."
   fi
 }
 
