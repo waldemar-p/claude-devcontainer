@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// wizard.mjs — interactive front-end for the secret broker.
+// wizard.mjs: interactive front-end for the secret broker.
 //
 // Walks EVERY variable in a project's .env and lets you decide, per variable:
 //   broker (known recipe) · create a recipe (unknown secret) · keep plain
@@ -13,16 +13,17 @@
 //
 // Usage:
 //   wizard.mjs --env <path> --store-dir <dir> [--recipes <path>] [--project <name>]
-//             [--smtp-alias cdev-smtp] [--smtp-port 587] [--detect]
+//             [--detect]
 
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import {
-  log, opt, hasFlag, parseEnv, varsFromLines, looksSecret, makeIsBrokered, matchHttpRecipe,
+  log, opt, hasFlag, parseEnv, varsFromLines, looksSecret, isBrokered, matchHttpRecipe,
   loadRecipes, readStoreFile, readJson, readDecisions, writeDecisions,
   seedRealVars, newState, brokerHttp, brokerSmtp, detectSmtp,
   writeStoreAndManifest, rewriteEnv, unhandledVars, saveCustomHttpRecipe,
+  SMTP_ALIAS, SMTP_PORT,
 } from "./lib.mjs";
 
 // ── args ──────────────────────────────────────────────────────────────────────
@@ -35,10 +36,6 @@ const CUSTOM_RECIPES = resolve(
   process.env.XDG_CONFIG_HOME || `${process.env.HOME}/.config`,
   "claude-devcontainer", "recipes.custom.json");
 const PROJECT = opt(args, "--project", "project");
-const SMTP_ALIAS = opt(args, "--smtp-alias", "cdev-smtp");
-const SMTP_PORT = opt(args, "--smtp-port", "587");
-
-const isBrokered = makeIsBrokered(SMTP_ALIAS);
 
 // ── load .env + state ────────────────────────────────────────────────────────
 let envText;
@@ -53,17 +50,17 @@ const prevManifest = readJson(resolve(STORE_DIR, "broker.manifest.json"), null);
 const prevSmtp = prevManifest && Array.isArray(prevManifest.smtp) ? prevManifest.smtp[0] : null;
 const prevHttpByRef = new Map((prevManifest && prevManifest.http || []).map((e) => [e.secretRef, e]));
 const prevDecisions = readDecisions(STORE_DIR);
-const realVars = seedRealVars(vars, prevSecrets, isBrokered);
+const realVars = seedRealVars(vars, prevSecrets);
 
 // --detect: how many vars still need a decision? (used by run.sh on every cdev)
 if (hasFlag(args, "--detect")) {
-  console.log(`UNHANDLED=${unhandledVars(vars, prevDecisions, isBrokered).length}`);
+  console.log(`UNHANDLED=${unhandledVars(vars, prevDecisions).length}`);
   process.exit(0);
 }
 
-// ── interactive prompt plumbing (EOF / empty answer → default) ────────────────
+// ── interactive prompt plumbing (EOF / empty answer takes the default) ──────
 // Event-driven so it works the same whether stdin is a TTY, a pipe of answers
-// (tests), or empty (/dev/null → every prompt takes its default).
+// (tests), or empty (/dev/null: every prompt takes its default).
 const rl = createInterface({ input: process.stdin });
 const queue = [];     // buffered answer lines not yet consumed
 const waiters = [];    // pending ask() resolvers
@@ -79,7 +76,7 @@ function ask(q, def = "") {
 }
 
 // ── classify each var for the summary table ──────────────────────────────────
-const smtp = detectSmtp(recipes.smtp, vars, realVars, prevSmtp, SMTP_ALIAS, SMTP_PORT);
+const smtp = detectSmtp(recipes.smtp, vars, realVars, prevSmtp);
 const smtpKeys = new Set(smtp ? [smtp.passVar, smtp.userVar, smtp.hostVar, smtp.portVar].filter(Boolean) : []);
 
 function statusOf(key) {
@@ -89,7 +86,7 @@ function statusOf(key) {
   if (real === "") return "empty";
   const r = matchHttpRecipe(recipes, key, real);
   if (r) return `recipe: ${r.id}`;
-  if (looksSecret(key, real)) return "secret — no recipe";
+  if (looksSecret(key, real)) return "secret, no recipe";
   return "plain config";
 }
 
@@ -97,14 +94,14 @@ const state = newState(PROJECT);
 state.decisions = { ...prevDecisions };
 
 console.log("");
-log.info(`Secret wizard for "${PROJECT}" — ${vars.size} variable(s) in ${ENV_PATH}`);
+log.info(`Secret wizard for "${PROJECT}": ${vars.size} variable(s) in ${ENV_PATH}`);
 console.log("");
 for (const [key] of vars) console.log(`    ${key.padEnd(28)} ${statusOf(key)}`);
 console.log("");
 
 // ── 1. SMTP group ────────────────────────────────────────────────────────────
 if (smtp) {
-  const priorSmtp = smtpKeys.size > 0 && [...smtpKeys].some((k) => prevDecisions[k] === "smtp");
+  const priorSmtp = [...smtpKeys].some((k) => prevDecisions[k] === "smtp");
   let choice = "b";
   if (!priorSmtp) {
     console.log(`SMTP group: ${[...smtpKeys].join(", ")} → relay ${SMTP_ALIAS}:${SMTP_PORT} (creds held by broker, never in the container).`);
@@ -129,7 +126,7 @@ for (const [key, value] of vars) {
     const r = e ? { id: e.name, hosts: e.hosts, header: e.header, template: e.template }
                 : matchHttpRecipe(recipes, key, real);
     if (r) { brokerHttp(state, key, real, r); continue; }
-    // recipe vanished — fall through and re-ask
+    // recipe vanished: fall through and re-ask
   } else if (prevDecisions[key] === "plain") {
     continue; // already acknowledged
   }
@@ -175,7 +172,7 @@ if (state.store.length > 0) {
 
 const brokered = Object.values(state.decisions).filter((d) => d === "broker" || d === "smtp").length;
 const plain = Object.values(state.decisions).filter((d) => d === "plain").length;
-const skipped = unhandledVars(vars, state.decisions, isBrokered).length;
+const skipped = unhandledVars(vars, state.decisions).length;
 console.log("");
 log.ok(`Done: ${brokered} brokered, ${plain} kept plain, ${skipped} skipped (will resurface next run).`);
 if (state.store.length > 0) log.info(`Real values live in ${resolve(STORE_DIR, "secrets.env")} (0600, host-only).`);
@@ -185,7 +182,7 @@ process.exit(0);
 async function createRecipe(key) {
   const hostsRaw = await ask(`  Destination host(s) the secret may be sent to (comma-separated, e.g. api.example.com): `, "");
   const hosts = hostsRaw.split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
-  if (hosts.length === 0) { log.warn("  No host given — leaving this one unrouted."); return null; }
+  if (hosts.length === 0) { log.warn("  No host given. Leaving this one unrouted."); return null; }
   const header = await ask(`  HTTP header to inject [Authorization]: `, "Authorization");
   console.log("  Injection scheme:");
   console.log("    1) Bearer <secret>           (Authorization: Bearer …)");

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# run.sh — daily driver: starts the Sysbox devcontainer for a project and opens
+# run.sh: daily driver. starts the Sysbox devcontainer for a project and opens
 # a Claude Code session (or a shell) inside it. Run this whenever you want to
 # work in the isolated environment.
 #
 # Prerequisites:
 #   - Sysbox installed on the host  (run setup.sh once per machine)
-#   - .devcontainer/ present in the project  (run setup.sh once per project)
-#   - A Claude account — you log in once inside the container on first run
+#   - A container definition for the project  (run setup.sh once per project)
+#   - A Claude account (you log in once inside the container on first run)
 #
 # Usage:
 #   ./run.sh                              # uses current directory, opens claude
@@ -21,7 +21,7 @@ set -euo pipefail
 # ── Pinned CLI version ────────────────────────────────────────────────────────
 # Bump after testing: npm info @devcontainers/cli version
 # Must stay >=0.80.2 on Docker 29+: earlier CLI versions check `docker events`
-# JSON for a `status` field, which Docker 29 dropped in favor of `Action` —
+# JSON for a `status` field, which Docker 29 dropped in favor of `Action`;
 # without the fix, `up`/`rebuild` hang forever after "Container started" with
 # zero output (github.com/devcontainers/cli#1102, fixed in 0.80.2). Pinned to
 # 0.86.1, not the current 0.87.0+, because 0.87.0 turned on lockfile writes
@@ -82,14 +82,14 @@ Options:
   --regen-config      Rewrite this project's container definition (setup.sh --force
                       --files-only) before starting/rebuilding, e.g. to pick up a
                       setup.sh template change. Re-specify --port/--cpus/--memory if
-                      you'd previously customized them — they aren't persisted.
+                      you'd previously customized them; they aren't persisted.
   --force             Skip confirmation prompts (--broker-restore)
   --no-broker-prompt  Don't auto-launch the secret wizard on unhandled .env vars
   --help              Show this message
 
 Prerequisites:
   - Sysbox installed on the host (run setup.sh once per machine)
-  - .devcontainer/ present in the project (run setup.sh once per project)
+  - A container definition for the project (run setup.sh once per project)
   - A Claude account (you log in once inside the container on first run)
 
 Examples:
@@ -121,7 +121,7 @@ update()  { printf '\e[0;33m[update]\e[0m %s\n' "$*"; }
 # ── Broker helpers ────────────────────────────────────────────────────────────
 # Per-project host store (outside any container mount): holds the real secret
 # values, the manifest, the mitmproxy CA, and the generated postfix env-file.
-# Sidecar images are pinned by digest, not ":latest" — these containers hold the
+# Sidecar images are pinned by digest, not ":latest", because these containers hold the
 # real brokered secrets (mitmproxy: secrets.env mount; postfix: env-file), so a
 # malicious upstream re-tag of "latest" must not be able to swap them out.
 # Refresh with: docker buildx imagetools inspect <repo>:latest --format '{{.Manifest.Digest}}'
@@ -135,7 +135,9 @@ broker_store_dir() {
   printf '%s/claude-devcontainer/%s-%s' "${XDG_CONFIG_HOME:-$HOME/.config}" "$PROJECT_NAME" "$(broker_hash)"
 }
 broker_active() { [[ -f "$(broker_store_dir)/broker.manifest.json" ]]; }
-# Host-owned container definition written by setup.sh — outside the project tree.
+# ID of this project's running agent container, or empty.
+agent_cid() { docker ps -q --filter "label=devcontainer.local_folder=${PROJECT_DIR}" 2>/dev/null | head -1 || true; }
+# Host-owned container definition written by setup.sh, outside the project tree.
 # Passed to every devcontainer up/exec/build via --override-config so the CLI
 # never reads (and an agent can never weaponise) an in-workspace .devcontainer/.
 container_cfg() { printf '%s/container/devcontainer.json' "$(broker_store_dir)"; }
@@ -147,7 +149,7 @@ broker_smtp_name() { printf 'cdev-smtp-%s-%s'   "$PROJECT_NAME" "$(broker_hash)"
 broker_mitm_name() { printf 'cdev-mitm-%s-%s'   "$PROJECT_NAME" "$(broker_hash)"; }
 
 # Docker's default bridge MTU (1500) can exceed the host's real path MTU (e.g.
-# PPPoE DSL, often 1492) — TCP then hangs on anything past a few small packets
+# PPPoE DSL, often 1492). TCP then hangs on anything past a few small packets
 # instead of failing fast. setup.sh only bakes a --network=<name> runArg when
 # install.sh's probe (mtu.conf) found actual clamping, so this is a no-op on a
 # plain 1500 connection. Same name formula as setup.sh's AGENT_NET_NAME.
@@ -168,7 +170,7 @@ broker_up() {
 
   # render postfix.env (secrets) + learn which transports are configured.
   # Parse only the two boolean facts render.mjs is contracted to print; never
-  # eval its stdout — render.mjs lives in the read-write workspace.
+  # eval its stdout: render.mjs lives in the read-write workspace.
   local _render_out
   _render_out=$(node "${BROKER_DIR}/render.mjs" --store-dir "$store") \
     || { warn "Broker: render.mjs failed; skipping broker sidecars."; return 0; }
@@ -199,7 +201,7 @@ broker_up() {
     # Wait for the CA so the agent's postStart (start-docker.sh) can trust it.
     local ca="${store}/mitmproxy/mitmproxy-ca-cert.pem"
     local _w; for _w in $(seq 1 15); do [[ -f "$ca" ]] && break; sleep 1; done
-    [[ -f "$ca" ]] || warn "mitmproxy CA not generated within 15s — HTTPS injection may fail this session."
+    [[ -f "$ca" ]] || warn "mitmproxy CA not generated within 15s. HTTPS injection may fail this session."
   fi
 
   if [[ "$has_smtp" == "1" ]]; then
@@ -220,9 +222,9 @@ broker_up() {
 BROKER_ENV_ARGS=()
 broker_connect() {
   broker_active || return 0
-  local net cid mitm_ca
+  local net cid
   net=$(broker_net)
-  cid=$(docker ps -q --filter "label=devcontainer.local_folder=${PROJECT_DIR}" | head -1)
+  cid=$(agent_cid)
   [[ -n "$cid" ]] || { warn "Broker: could not find agent container to attach to network."; return 0; }
   docker network connect "$net" "$cid" 2>/dev/null || true   # ignore "already connected"
 
@@ -238,8 +240,6 @@ broker_connect() {
       --remote-env "NODE_EXTRA_CA_CERTS=/usr/local/share/cdev-ca/mitmproxy-ca-cert.pem"
       --remote-env "REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt"
     )
-    mitm_ca="$(broker_store_dir)/mitmproxy/mitmproxy-ca-cert.pem"
-    [[ -f "$mitm_ca" ]] || warn "Broker: mitmproxy CA not generated yet — HTTPS injection may fail on first request."
   fi
 }
 
@@ -251,7 +251,7 @@ broker_teardown() {
 
 # ── Broker store backup ──────────────────────────────────────────────────────
 # A second host-only copy of the secret store so an accidental delete / reimage
-# doesn't lose the only copy. Same 0600 host file — never in the project tree or
+# doesn't lose the only copy. Same 0600 host file, never in the project tree or
 # a container mount. Location is configurable; default sits beside the stores.
 broker_backup_base() {
   printf '%s' "${CDEV_BROKER_BACKUP_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/_backups}"
@@ -260,17 +260,17 @@ broker_backup_dir() {
   local base dir meta
   base=$(realpath -m "$(broker_backup_base)")
   # Never let the backup land inside the project (it would be bind-mounted and
-  # become readable by the agent — the exact thing the broker prevents).
+  # become readable by the agent, the exact thing the broker prevents).
   case "$base/" in
     "$PROJECT_DIR"/*) err "CDEV_BROKER_BACKUP_DIR must be outside the project directory ($PROJECT_DIR)." ;;
   esac
   dir="${base}/${PROJECT_NAME}"
   meta="${dir}/backup.meta.json"
-  # Name collision: a backup already exists for a DIFFERENT project path → use
+  # Name collision: a backup already exists for a DIFFERENT project path, so use
   # a hash-suffixed dir so we don't clobber the other project's backup.
   if [[ -f "$meta" ]] && ! grep -q "\"projectPath\": \"${PROJECT_DIR//\//\\/}\"" "$meta" 2>/dev/null; then
     dir="${base}/${PROJECT_NAME}-$(broker_hash)"
-    warn "Backup name collision for '${PROJECT_NAME}' — using ${dir}."
+    [[ -d "$dir" ]] || warn "Backup name collision for '${PROJECT_NAME}'. Using ${dir}."
   fi
   printf '%s' "$dir"
 }
@@ -286,14 +286,16 @@ broker_backup_sync() {
   if [[ ! -s "$src" ]]; then
     backup=$(broker_backup_dir)
     if [[ -s "${backup}/secrets.env" ]]; then
-      warn "Secret store for '${PROJECT_NAME}' looks empty/lost — restore it with: cdev-broker-restore"
+      warn "Secret store for '${PROJECT_NAME}' looks empty or lost. Restore it with: cdev-broker-restore"
     fi
     return 0
   fi
   backup=$(broker_backup_dir)
   dst="${backup}/secrets.env"
   if [[ -f "$dst" ]] && cmp -s "$src" "$dst" \
-     && cmp -s "${store}/broker.manifest.json" "${backup}/broker.manifest.json" 2>/dev/null; then
+     && cmp -s "${store}/broker.manifest.json" "${backup}/broker.manifest.json" 2>/dev/null \
+     && { [[ ! -f "${store}/broker.decisions.json" ]] \
+          || cmp -s "${store}/broker.decisions.json" "${backup}/broker.decisions.json" 2>/dev/null; }; then
     return 0   # already in sync
   fi
   mkdir -p "$backup"; chmod 700 "$backup" 2>/dev/null || true
@@ -318,19 +320,16 @@ broker_backup_restore() {
     || err "No backup found for '${PROJECT_NAME}' at ${backup}."
 
   if [[ -f "${store}/secrets.env" ]] && cmp -s "${store}/secrets.env" "${backup}/secrets.env"; then
-    info "Secret store for '${PROJECT_NAME}' already matches the backup — nothing to restore."
+    info "Secret store for '${PROJECT_NAME}' already matches the backup. Nothing to restore."
     return 0
   fi
 
   if [[ -s "${store}/secrets.env" ]]; then
     warn "The current store and the backup differ:"
     local only_backup only_primary
-    only_backup=$(comm -23 \
-      <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "${backup}/secrets.env" | sort -u) \
-      <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "${store}/secrets.env" | sort -u) | tr -d '=' | paste -sd' ' -)
-    only_primary=$(comm -13 \
-      <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "${backup}/secrets.env" | sort -u) \
-      <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "${store}/secrets.env" | sort -u) | tr -d '=' | paste -sd' ' -)
+    _keys() { grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' "$1" | tr -d '=' | sort -u; }
+    only_backup=$(comm -23 <(_keys "${backup}/secrets.env") <(_keys "${store}/secrets.env") | paste -sd' ' -)
+    only_primary=$(comm -13 <(_keys "${backup}/secrets.env") <(_keys "${store}/secrets.env") | paste -sd' ' -)
     [[ -n "$only_backup" ]]  && warn "  only in backup : ${only_backup}"
     [[ -n "$only_primary" ]] && warn "  only in current: ${only_primary}"
     warn "  (values may also differ for keys present in both)"
@@ -382,7 +381,7 @@ check_updates() {
         2>/dev/null | grep '"tag_name"' | sed 's/.*"v\([^"]*\)".*/\1/' || true)
       if [[ -n "$lat" && "$cur" != "$lat" ]]; then
         printf 'sysbox-ce  %s → %s\n' "$cur" "$lat"
-        printf '    re-run: setup.sh --sysbox-version %s\n' "$lat"
+        printf '    install: setup.sh --sysbox-version %s\n' "$lat"
       fi
     fi
   } > "${tmp}/sysbox" 2>/dev/null &
@@ -433,24 +432,18 @@ sync_claude_prefs() {
   # The container rewrites these as (mapped) root, so they return host-root-owned
   # and unwritable in place. Write a temp then rename over the target: rename
   # needs write on the dir (we own it), not on the root-owned file it replaces.
-  if [[ -f "${HOST_CLAUDE}/settings.json" ]] && command -v node >/dev/null 2>&1 \
-     && node -e '
+  # No host settings, no node, or malformed JSON (node throws): write a bypass-only file.
+  if ! { [[ -f "${HOST_CLAUDE}/settings.json" ]] && command -v node >/dev/null 2>&1 \
+         && node -e '
       const fs = require("fs");
       const [src, dst] = process.argv.slice(1);
-      const bypass = { permissions: { defaultMode: "bypassPermissions" } };
-      try {
-        const m = JSON.parse(fs.readFileSync(src, "utf8"));
-        delete m.sandbox;
-        m.permissions = m.permissions || {};
-        m.permissions.defaultMode = "bypassPermissions";
-        fs.writeFileSync(dst + ".tmp", JSON.stringify(m, null, 2) + "\n");
-      } catch {
-        fs.writeFileSync(dst + ".tmp", JSON.stringify(bypass, null, 2) + "\n");
-      }
+      const m = JSON.parse(fs.readFileSync(src, "utf8"));
+      delete m.sandbox;
+      m.permissions = m.permissions || {};
+      m.permissions.defaultMode = "bypassPermissions";
+      fs.writeFileSync(dst + ".tmp", JSON.stringify(m, null, 2) + "\n");
       fs.renameSync(dst + ".tmp", dst);
-    ' "${HOST_CLAUDE}/settings.json" "$settings"; then
-    :
-  else
+    ' "${HOST_CLAUDE}/settings.json" "$settings" 2>/dev/null; }; then
     printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' > "${settings}.tmp" \
       && mv -f "${settings}.tmp" "$settings"
   fi
@@ -496,9 +489,7 @@ fi
 # is the guarantee. The host's own ~/.claude is never touched.
 if [[ "$OPEN_LOGOUT" == true ]]; then
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    CONTAINER_ID=$(docker ps -q \
-      --filter "label=devcontainer.local_folder=${PROJECT_DIR}" 2>/dev/null \
-      | head -1 || true)
+    CONTAINER_ID=$(agent_cid)
     if [[ -n "$CONTAINER_ID" ]]; then
       info "Revoking the container's Claude grant..."
       docker exec "$CONTAINER_ID" claude /logout >/dev/null 2>&1 || true
@@ -516,7 +507,7 @@ if [[ "$OPEN_LOGOUT" == true ]]; then
         const j = JSON.parse(fs.readFileSync(p, "utf8"));
         delete j.oauthAccount;
         fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
-      } catch { /* malformed — leave it; the missing credentials file is enough */ }
+      } catch { /* malformed: leave it; the missing credentials file is enough */ }
     ' "${CLAUDE_HOME_STORE}/.claude.json" 2>/dev/null || true
   fi
 
@@ -531,15 +522,13 @@ command -v docker >/dev/null 2>&1 \
 docker info >/dev/null 2>&1 \
   || err "Docker daemon is not running. Start it first: sudo systemctl start docker"
 
-info "Project : $(basename "$PROJECT_DIR")  ($PROJECT_DIR)"
+info "Project : ${PROJECT_NAME}  ($PROJECT_DIR)"
 
 # ── 1. Stop mode (does not require devcontainer.json) ─────────────────────────
 
 if [[ "$OPEN_STOP" == true ]]; then
   info "Looking for running devcontainer..."
-  CONTAINER_ID=$(docker ps -q \
-    --filter "label=devcontainer.local_folder=${PROJECT_DIR}" 2>/dev/null \
-    | head -1 || true)
+  CONTAINER_ID=$(agent_cid)
   if [[ -z "$CONTAINER_ID" ]]; then
     info "No running devcontainer found for $PROJECT_DIR."
   else
@@ -555,13 +544,13 @@ CONTAINER_CFG="$(container_cfg)"
 
 # --regen-config rewrites the container definition from the current setup.sh
 # templates (e.g. to pick up a new mount) without touching Sysbox/Docker-daemon
-# DNS/etc. — --files-only skips all of that host-level work, so this is just a
+# DNS/etc.: --files-only skips all of that host-level work, so this is just a
 # file rewrite. Does NOT restore --port/--cpus/--memory: those are one-shot
 # setup.sh args, never persisted, so a prior customization needs re-specifying.
 if [[ "$OPEN_REGEN_CONFIG" == true ]]; then
   info "Regenerating container definition (--regen-config)..."
   "${SCRIPT_DIR}/setup.sh" --force --files-only --project-dir "$PROJECT_DIR" \
-    || err "setup.sh --force --files-only failed — see output above."
+    || err "setup.sh --force --files-only failed. See the output above."
 fi
 
 [[ -f "$CONTAINER_CFG" ]] \
@@ -601,11 +590,25 @@ fi
 
 # ── 3b. Rebuild mode ──────────────────────────────────────────────────────────
 
+# Bumps the CLAUDE_CODE_VERSION build arg pinned in the container definition to
+# npm's latest, so a rebuild actually upgrades Claude Code. The pin stays in the
+# file, so plain container recreation remains reproducible between rebuilds.
+# If the lookup fails or returns garbage, the existing pin stays.
+bump_claude_code_version() {
+  local cfg="$1" lat
+  lat=$(timeout 10 npm info @anthropic-ai/claude-code version 2>/dev/null || true)
+  [[ "$lat" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || { warn "Could not look up the latest Claude Code. Keeping the pinned version."; return 0; }
+  sed -i -E "s/(\"CLAUDE_CODE_VERSION\": \")[^\"]*\"/\1${lat}\"/" "$cfg"
+  info "Claude Code pinned to ${lat}."
+}
+
 if [[ "$OPEN_REBUILD" == true ]]; then
+  bump_claude_code_version "$CONTAINER_CFG"
   info "Rebuilding devcontainer image (this may take a few minutes)..."
   # ponytail: `build` (unlike up/exec) has no --override-config flag, only --config
   devcontainer build --workspace-folder "$PROJECT_DIR" --config "$CONTAINER_CFG" \
-    || err "devcontainer build failed — see output above."
+    || err "devcontainer build failed. See the output above."
   success "Image rebuilt."
 fi
 
@@ -627,7 +630,7 @@ if [[ "$OPEN_SHELL" == false && "$NO_BROKER_PROMPT" != true \
     node "${BROKER_DIR}/wizard.mjs" \
       --env "${PROJECT_DIR}/.env" --store-dir "$STORE" \
       --project "$PROJECT_NAME" --recipes "${BROKER_DIR}/recipes.json" \
-      || warn "Secret wizard exited non-zero — continuing."
+      || warn "Secret wizard exited non-zero. Continuing."
     broker_backup_sync
   fi
 fi
@@ -639,12 +642,6 @@ fi
 # container on --rebuild so config changes actually take effect.
 UP_EXTRA_ARGS=()
 [[ "$OPEN_REBUILD" == true ]] && UP_EXTRA_ARGS=(--remove-existing-container)
-
-# Remember whether the container was already up — .env variables are injected
-# per-session either way, but the message should make that explicit.
-WAS_RUNNING=false
-docker ps -q --filter "label=devcontainer.local_folder=${PROJECT_DIR}" 2>/dev/null \
-  | grep -q . && WAS_RUNNING=true
 
 # Refresh the container's non-auth Claude preferences in the host-only store
 # (settings.json/CLAUDE.md). Host credentials/transcripts are never copied or
@@ -660,20 +657,20 @@ agent_net_up
 
 # devcontainer up goes silent for long stretches (docker layer pulls, npm
 # install), which reads as "stuck". Stream the full output to a host-only log
-# file and show a live spinner + elapsed time (plus a build % when buildkit emits
-# [step/total]) so the terminal always shows progress. Full detail stays in the
-# log; on failure we dump its tail.
+# file and show a live spinner, elapsed time, and a ~% estimated from the last
+# successful start, so the terminal always shows progress. Full detail stays in
+# the log; on failure we dump its tail.
 LOG_DIR="$(broker_store_dir)/logs"
 mkdir -p "$LOG_DIR"
 # ponytail: keep the last 5 up-logs, drop older ones
 find "$LOG_DIR" -maxdepth 1 -name 'up-*.log' -printf '%T@ %p\n' 2>/dev/null \
   | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -f || true
 UP_LOG="${LOG_DIR}/up-$(date +%Y%m%d-%H%M%S).log"
-info "Starting devcontainer (building image on first run — this may take a few minutes)..."
+info "Starting devcontainer (the first run builds the image, which may take a few minutes)..."
 info "Logs: ${UP_LOG}"
 
 # stdbuf line-buffers tr so the log (and the live status below) update per line,
-# not in 4 KB blocks — otherwise the log looks frozen through a whole build /
+# not in 4 KB blocks. Otherwise the log looks frozen through a whole build /
 # npm install and you can't tell running from hung. Fall back to plain tr if
 # stdbuf is absent.
 _flush=(); command -v stdbuf >/dev/null 2>&1 && _flush=(stdbuf -oL)
@@ -683,7 +680,7 @@ up_pid=$!
 _start=$(date +%s)
 
 # Rough ETA: elapsed ÷ the last successful up for this project. Covers the whole
-# run (build + npm install), not just buildkit steps. ponytail: crude — a rebuild
+# run (build + npm install), not just buildkit steps. ponytail: crude, since a rebuild
 # vs a container-reuse swings it, so it's a "~", not a promise; 240s seeds the
 # first run before any real measurement exists.
 _baseline=$(cat "${LOG_DIR}/last-up-secs" 2>/dev/null || true)
@@ -692,31 +689,31 @@ _baseline=$(cat "${LOG_DIR}/last-up-secs" 2>/dev/null || true)
 if [[ -t 1 ]]; then
   _spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'; _i=0
   _quiet_note=90                   # after this many seconds of no new log output,
-  _last_size=0; _quiet_since=$_start  # annotate "(quiet Ns)" — a fact, not a verdict
+  _last_size=0; _quiet_since=$_start  # annotate "(quiet Ns)": the log stopped growing
   _probe_every=30; _last_probe=0   # while quiet, actively probe this often to KNOW
   while kill -0 "$up_pid" 2>/dev/null; do
     _i=$(( (_i + 1) % ${#_spin} ))
     _now=$(date +%s); _el=$(( _now - _start ))
     _pct=$(( _el * 100 / _baseline )); (( _pct > 99 )) && _pct=99
-    # track when the log last grew — output flowing means it's working; a long
+    # track when the log last grew: output flowing means it's working; a long
     # pause is just that, a pause (npm install / a big pull go quiet too).
     _size=$(stat -c%s "$UP_LOG" 2>/dev/null || echo 0)
     (( _size > _last_size )) && { _last_size=$_size; _quiet_since=$_now; }
     _quiet=$(( _now - _quiet_since )); _q=""
     if (( _quiet >= _quiet_note )); then
       _q="(quiet ${_quiet}s) "
-      # Quiet ≠ broken, so don't guess — probe the one thing that actually hangs
+      # Quiet ≠ broken, so don't guess: probe the one thing that actually hangs
       # here: DNS. If the container exists, resolve inside it; a pass means it's
       # working (just slow), a fail means it's genuinely stuck on the network.
       if (( _now - _last_probe >= _probe_every )); then
         _last_probe=$_now
-        _cid=$(docker ps -q --filter "label=devcontainer.local_folder=${PROJECT_DIR}" 2>/dev/null | head -1)
+        _cid=$(agent_cid)
         if [[ -z "$_cid" ]]; then
-          _v="\e[0;33mstill building the image (no container yet) — 'docker stats' shows if it's doing work\e[0m"
+          _v="\e[0;33mstill building the image (no container yet); 'docker stats' shows if it's doing work\e[0m"
         elif timeout 6 docker exec "$_cid" getent hosts registry.npmjs.org >/dev/null 2>&1; then
-          _v="\e[0;32mDNS OK inside the container — it's working, just slow\e[0m"
+          _v="\e[0;32mDNS OK inside the container: working, just slow\e[0m"
         else
-          _v="\e[0;31mDNS is FAILING inside the container — stuck on the network, not just slow\e[0m"
+          _v="\e[0;31mDNS is FAILING inside the container: stuck on the network, not just slow\e[0m"
         fi
         printf '\r\e[K[run] quiet %ds: %b\n' "$_quiet" "$_v"
       fi
@@ -738,7 +735,7 @@ fi
 up_rc=0; wait "$up_pid" || up_rc=$?
 if [[ $up_rc -ne 0 ]]; then
   tail -n 40 "$UP_LOG" >&2 2>/dev/null || true
-  err "devcontainer up failed — full log: ${UP_LOG}"
+  err "devcontainer up failed. Full log: ${UP_LOG}"
 fi
 UP_JSON=$(grep '"outcome"' "$UP_LOG" | tail -1) || true
 
@@ -750,10 +747,10 @@ success "Container is up."
 # Calibrate the next run's ETA from this successful one.
 printf '%s' "$(( $(date +%s) - _start ))" > "${LOG_DIR}/last-up-secs" 2>/dev/null || true
 
-# Verify the container actually launched under Sysbox — not just that Sysbox is
+# Verify the container actually launched under Sysbox, not just that Sysbox is
 # registered with Docker. Without host isolation, container-root is host-root, so
 # this is a hard stop, not a warning.
-_cid=$(docker ps -q --filter "label=devcontainer.local_folder=${PROJECT_DIR}" | head -1)
+_cid=$(agent_cid)
 [[ -n "$_cid" ]] || err "Could not find the started container to verify its runtime."
 _runtime=$(docker inspect -f '{{.HostConfig.Runtime}}' "$_cid" 2>/dev/null || true)
 [[ "$_runtime" == "sysbox-runc" ]] \
@@ -762,7 +759,7 @@ Host isolation is NOT in effect. Re-run ${SCRIPT_DIR}/setup.sh and rebuild."
 
 # Show the auto-assigned host ports. Docker picks a free ephemeral port per
 # container port (see setup.sh appPort), so multiple projects run without
-# clashing — but that means the host port differs each session, so print it.
+# clashing, but that means the host port differs each session, so print it.
 # A container can't query its own published host ports, so also hand the map
 # into the session as $CDEV_PORTS: both you (echo $CDEV_PORTS) and Claude can
 # read it any time to know where a dev server landed on the host.
@@ -783,7 +780,7 @@ fi
 CDEV_PORT_ARGS=()
 [[ -n "$CDEV_PORTS" ]] && CDEV_PORT_ARGS=(--remote-env "CDEV_PORTS=${CDEV_PORTS}")
 
-# devcontainer exec starts a fresh process env, not the host shell's — without
+# devcontainer exec starts a fresh process env, not the host shell's. Without
 # forwarding these the container falls back to the base image's profile
 # defaults (e.g. TERM=xterm, no COLORTERM), so Claude Code's TUI can't detect
 # truecolor support and renders things like the text-selection highlight in a
@@ -795,8 +792,8 @@ TERM_ARGS=()
 # Attach the agent to the broker network and collect proxy/CA env for the session.
 broker_connect
 
-# Keep the off-machine backup of the secret store current (picks up manual edits
-# / rotations to secrets.env). No-op unless the broker is active for this project.
+# Keep the second host-only copy of the secret store current (picks up manual
+# edits and rotations to secrets.env). No-op unless the broker is active.
 broker_backup_sync
 
 # ── 5. Software update notifications (once per day) ───────────────────────────
@@ -808,7 +805,7 @@ check_updates
 # host must still review the workspace before acting on it.
 warn "Containment reminder:"
 warn "  • Sysbox isolates the container; in-container .git masks are guardrails,"
-warn "    not a hard wall — review .git/hooks, .git/config and any build scripts"
+warn "    not a hard wall. Review .git/hooks, .git/config and any build scripts"
 warn "    on the HOST before running git/builds there."
 warn "  • The agent has unrestricted outbound network access by design."
 
@@ -816,8 +813,8 @@ warn "  • The agent has unrestricted outbound network access by design."
 
 # Parse .env from the project directory into `export KEY=VALUE` lines
 # (printf %q so any value survives bash re-parsing). The lines are piped into
-# the container over stdin — unlike --remote-env they never appear in the
-# host's process list — and staged in a root-only file that the session
+# the container over stdin (unlike --remote-env they never appear in the
+# host's process list) and staged in a root-only file that the session
 # sources and deletes before claude starts. Re-parsed on every run, so editing
 # .env and re-running this script refreshes the variables in an already-running
 # container without a restart.
@@ -843,21 +840,12 @@ if [[ "$OPEN_SHELL" == true ]]; then
     "${BROKER_ENV_ARGS[@]}" "${CDEV_PORT_ARGS[@]}" "${TERM_ARGS[@]}" -- bash -l
 else
   # Stage parsed .env variables in the container (root-only file, via stdin).
-  if (( ENV_COUNT > 0 )); then
-    printf '%s' "$ENV_EXPORTS" | devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" -- \
-      bash -c 'umask 077 && cat > /root/.cdev-env' \
-      || err "Failed to stage .env variables in the container."
-    if [[ "$WAS_RUNNING" == true ]]; then
-      info "Container already running — refreshed ${ENV_COUNT} variable(s) from .env for this session."
-    else
-      info "Loaded ${ENV_COUNT} variable(s) from .env for this session."
-    fi
-  else
-    # No usable .env — clear any staging file left behind by a killed session
-    # so stale secrets can't leak into this one.
-    devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" -- rm -f /root/.cdev-env \
-      2>/dev/null || true
-  fi
+  # Always written, even when empty, so a staging file left behind by a killed
+  # session is overwritten and its stale secrets can't leak into this one.
+  printf '%s' "$ENV_EXPORTS" | devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" -- \
+    bash -c 'umask 077 && cat > /root/.cdev-env' \
+    || err "Failed to stage .env variables in the container."
+  (( ENV_COUNT > 0 )) && info "Loaded ${ENV_COUNT} variable(s) from .env for this session."
 
   # Mask .env with an empty bind mount inside the container (host file untouched).
   # Sysbox grants CAP_SYS_ADMIN inside the container so the mount call works.
@@ -877,8 +865,7 @@ else
   # grant in the shared store), so it survives across sessions and never touches
   # the host's grant. Use `cdev-logout` to revoke the container's login.
   devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" \
-    --remote-env IS_SANDBOX=1 \
     "${BROKER_ENV_ARGS[@]}" "${CDEV_PORT_ARGS[@]}" "${TERM_ARGS[@]}" \
     -- bash -ic 'if [ -f /root/.cdev-env ]; then set -a; . /root/.cdev-env; set +a; rm -f /root/.cdev-env; fi; claude'
-  info "Session closed — container login preserved (host untouched)."
+  info "Session closed. Container login preserved (host untouched)."
 fi

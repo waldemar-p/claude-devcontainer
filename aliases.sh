@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# aliases.sh — shell functions for claude-devcontainer.
+# aliases.sh: shell functions for claude-devcontainer.
 # Source this file from ~/.bashrc or ~/.zshrc:
 #
 #   source ~/.local/share/claude-devcontainer/aliases.sh
 
-# Bypass the custom cd() from ~/.bash_profile that runs ls -la after every
-# directory change — if used inside $(...), its output would be captured into
-# the variable instead of just the pwd result.
+# builtin cd skips any user cd() wrapper whose output (e.g. an ls after every
+# change) would otherwise end up captured by the $(...) below.
 _cdev_cd() { builtin cd "$@" || return; }
 
 # Resolve the directory of this file (bash and zsh compatible)
@@ -43,7 +42,7 @@ cdev-status() {
 }
 
 # Stop every running devcontainer (all projects)
-# xargs instead of unquoted expansion — zsh does not word-split by default
+# xargs instead of unquoted expansion, because zsh does not word-split by default
 cdev-stop-all() {
   local ids
   ids=$(docker ps -q --filter "label=devcontainer.local_folder")
@@ -59,7 +58,7 @@ cdev-help() {
   cat <<'HELP'
 claude-devcontainer commands:
   cdev           open Claude Code in the current project
-  cdev-setup     write .devcontainer/ files into the current project
+  cdev-setup     write this project's container definition (host-only store)
   cdev-shell     open a bash session inside the container
   cdev-rebuild   rebuild the container image, then open Claude
   cdev-stop      stop the current project's container

@@ -1,14 +1,17 @@
-"""mitm-inject.py — mitmproxy addon that injects real credentials into outbound
+"""mitm-inject.py: mitmproxy addon that injects real credentials into outbound
 requests for allowlisted hosts only, and passes everything else through
 untouched (so the agent keeps unlimited outbound access for research).
 
-Runs inside the broker container, which holds the secrets — the agent container
+Runs inside the broker container, which holds the secrets; the agent container
 never sees them. Loads two files (paths from env):
   CDEV_MANIFEST  broker.manifest.json  (the "http" section: host -> header rule)
   CDEV_SECRETS   secrets.env           (KEY=VALUE real secret values)
 
-Injection is keyed on an EXACT host match, so a request to an unlisted host
-(e.g. an exfiltration attempt to evil.com) never receives any secret.
+Injection is keyed on an EXACT match of the real destination host
+(flow.request.host), only over https, and only when the client-supplied Host
+header agrees with it. A request to an unlisted host (e.g. evil.com) never
+receives a secret, including one that spoofs "Host: api.stripe.com": mitmproxy's
+pretty_host follows that header, so keying on it would hand the key to evil.com.
 
 Template syntax in a manifest http entry:
   "${VALUE}"              -> the raw secret
@@ -67,7 +70,7 @@ class Injector:
         for svc in manifest.get("http", []):
             secret = secrets.get(svc["secretRef"])
             if secret is None:
-                ctx.log.warn(f"[cdev-broker] no value for {svc['secretRef']} — skipping {svc['name']}")
+                ctx.log.warn(f"[cdev-broker] no value for {svc['secretRef']}; skipping {svc['name']}")
                 continue
             for host in svc["hosts"]:
                 rules[host.lower()] = {
@@ -82,7 +85,11 @@ class Injector:
         self.load()
 
     def request(self, flow: http.HTTPFlow):
-        rule = self.rules.get(flow.request.pretty_host.lower())
+        req = flow.request
+        host = req.host.lower()
+        if req.scheme != "https" or req.pretty_host.lower() != host:
+            return
+        rule = self.rules.get(host)
         if rule:
             flow.request.headers[rule["header"]] = rule["value"]
 

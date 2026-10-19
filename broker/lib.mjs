@@ -1,4 +1,4 @@
-// lib.mjs — shared helpers for the secret broker (wizard.mjs + render.mjs).
+// lib.mjs: shared helpers for the secret broker (wizard.mjs + render.mjs).
 //
 // Pure parsing/classification plus the brokering "state" mutations and the file
 // writers, kept here so the round-trip and merge logic live in one place.
@@ -24,7 +24,7 @@ export const hasFlag = (args, name) => args.includes(name);
 
 // ── .env round-trip ──────────────────────────────────────────────────────────
 // Strip surrounding quotes; double-quoted values may carry escaped quotes (\")
-// written by fmt() — unescape them so the round-trip is lossless (render.mjs and
+// written by fmt(); unescape them so the round-trip is lossless (render.mjs and
 // mitm-inject.py apply the same rule on read).
 function stripQuotes(val) {
   const dq = val.match(/^"(.*)"$/);
@@ -66,10 +66,15 @@ export function looksSecret(key, value) {
   return false;
 }
 
+// The SMTP relay sidecar: run.sh starts postfix on its default port with this
+// network alias, so both are fixed.
+export const SMTP_ALIAS = "cdev-smtp";
+export const SMTP_PORT = "587";
+
 // A .env entry that is already brokered carries no real value: blank (SMTP cred /
 // empty config), an HTTP placeholder, or the SMTP relay alias.
-export const makeIsBrokered = (smtpAlias) => (v) =>
-  v === "" || /^brokered_.+_placeholder$/.test(v) || v === smtpAlias;
+export const isBrokered = (v) =>
+  v === "" || /^brokered_.+_placeholder$/.test(v) || v === SMTP_ALIAS;
 
 export function matchHttpRecipe(recipes, key, value) {
   return (recipes.http || []).find((r) =>
@@ -98,14 +103,8 @@ export function saveCustomHttpRecipe(customPath, recipe) {
 
 // ── store / manifest / decisions I/O ─────────────────────────────────────────
 export function readStoreFile(path) {
-  const out = {};
-  try {
-    for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
-      const m = line.replace(/^export\s+/, "").match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-      if (m) out[m[1]] = stripQuotes(m[2]);
-    }
-  } catch { /* no prior store */ }
-  return out;
+  try { return Object.fromEntries(varsFromLines(parseEnv(readFileSync(path, "utf8")))); }
+  catch { return {}; }   // no prior store
 }
 
 export function readJson(path, fallback = null) {
@@ -126,14 +125,8 @@ export function writeDecisions(storeDir, decisions) {
 // Vars in .env that still need a decision: not yet recorded AND still holding a
 // real value (a brokered placeholder/blank or the relay alias counts as handled,
 // which also covers empty config vars and pre-decisions brokered projects).
-export function unhandledVars(vars, decisions, isBrokered) {
-  const out = [];
-  for (const [k, v] of vars) {
-    if (decisions[k]) continue;
-    if (isBrokered(v)) continue;
-    out.push(k);
-  }
-  return out;
+export function unhandledVars(vars, decisions) {
+  return [...vars].filter(([k, v]) => !decisions[k] && !isBrokered(v)).map(([k]) => k);
 }
 
 // ── brokering state + mutations ──────────────────────────────────────────────
@@ -144,14 +137,13 @@ export function newState(project) {
     placeholders: new Map(),   // key -> placeholder written into .env
     smtpBlank: new Set(),       // smtp cred keys to blank in .env
     smtpRewrite: new Map(),     // smtp host/port keys -> broker value
-    classified: new Set(),
     decisions: {},              // key -> "broker" | "smtp" | "plain"
   };
 }
 
 // Resolve each var to its real value, recovering brokered ones from the store so
 // re-runs never lose previously brokered secrets.
-export function seedRealVars(vars, prevSecrets, isBrokered) {
+export function seedRealVars(vars, prevSecrets) {
   const realVars = new Map();
   for (const [k, v] of vars) {
     realVars.set(k, (isBrokered(v) && prevSecrets[k] !== undefined) ? prevSecrets[k] : v);
@@ -164,7 +156,6 @@ export function brokerHttp(state, key, value, recipe) {
   const placeholder = `brokered_${recipe.id}_placeholder`;
   state.store.push({ key, value });
   state.placeholders.set(key, placeholder);
-  state.classified.add(key);
   state.decisions[key] = "broker";
   state.manifest.http.push({
     name: recipe.id, secretRef: key, hosts: recipe.hosts,
@@ -177,14 +168,14 @@ export function brokerHttp(state, key, value, recipe) {
 // to the relay alias). Mutates state. `g` carries the resolved var names + values.
 export function brokerSmtp(state, g) {
   state.store.push({ key: g.passVar, value: g.passValue });
-  state.smtpBlank.add(g.passVar); state.classified.add(g.passVar); state.decisions[g.passVar] = "smtp";
+  state.smtpBlank.add(g.passVar); state.decisions[g.passVar] = "smtp";
   if (g.userVar) {
     state.store.push({ key: g.userVar, value: g.userValue });
-    state.smtpBlank.add(g.userVar); state.classified.add(g.userVar); state.decisions[g.userVar] = "smtp";
+    state.smtpBlank.add(g.userVar); state.decisions[g.userVar] = "smtp";
   }
-  state.smtpRewrite.set(g.hostVar, g.relayAlias); state.classified.add(g.hostVar); state.decisions[g.hostVar] = "smtp";
+  state.smtpRewrite.set(g.hostVar, g.relayAlias); state.decisions[g.hostVar] = "smtp";
   if (g.portVar) {
-    state.smtpRewrite.set(g.portVar, g.relayPort); state.classified.add(g.portVar); state.decisions[g.portVar] = "smtp";
+    state.smtpRewrite.set(g.portVar, g.relayPort); state.decisions[g.portVar] = "smtp";
   }
   state.manifest.smtp.push({
     name: "smtp",
@@ -197,7 +188,7 @@ export function brokerSmtp(state, g) {
 
 // Detect the SMTP group from recipes + resolved vars (or null). Pulls the real
 // upstream from a prior manifest when .env already points at the relay alias.
-export function detectSmtp(recipesSmtp, vars, realVars, prevSmtp, smtpAlias, smtpPort) {
+export function detectSmtp(recipesSmtp, vars, realVars, prevSmtp) {
   const passVar = recipesSmtp.passwordVars.find((v) => realVars.get(v));
   const hostVar = recipesSmtp.hostVars.find((v) => vars.has(v));
   if (!passVar || !hostVar) return null;
@@ -210,7 +201,7 @@ export function detectSmtp(recipesSmtp, vars, realVars, prevSmtp, smtpAlias, smt
     upstreamHost: prevSmtp ? prevSmtp.upstreamHost : vars.get(hostVar),
     upstreamPort: prevSmtp ? prevSmtp.upstreamPort
       : (portVar ? vars.get(portVar) : String(recipesSmtp.defaultPort)),
-    relayAlias: smtpAlias, relayPort: smtpPort,
+    relayAlias: SMTP_ALIAS, relayPort: SMTP_PORT,
   };
 }
 

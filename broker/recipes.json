@@ -1,5 +1,5 @@
 {
-  "_comment": "Recipes map .env variables to broker routing. SMTP is detected as a group (a *_PASSWORD with a matching *_HOST). HTTP recipes match a single secret variable by name and/or value pattern and declare which host(s) the secret may be injected toward and how. 'import' uses these to auto-classify; anything unmatched is reported for manual routing. ${VALUE} in a header template is replaced with the real secret value at inject time (inside the broker, never in the container).",
+  "_comment": "Recipes map .env variables to broker routing. SMTP is detected as a group (a *_PASSWORD with a matching *_HOST). HTTP recipes match a single secret variable by name and/or value pattern and declare which host(s) the secret may be injected toward and how. wizard.mjs uses these to classify each var; for an unmatched secret it offers to create a recipe. ${VALUE} in a header template is replaced with the real secret value at inject time (inside the broker, never in the container).",
   "smtp": {
     "passwordVars": ["MAIL_PASSWORD", "MAIL_PASS", "SMTP_PASSWORD", "SMTP_PASS", "MAILER_PASSWORD"],
     "usernameVars": ["MAIL_USERNAME", "MAIL_USER", "SMTP_USERNAME", "SMTP_USER", "MAILER_USER"],

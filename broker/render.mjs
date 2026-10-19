@@ -1,24 +1,23 @@
 #!/usr/bin/env node
-// render.mjs — turn a broker manifest + secret store into runtime inputs for the
+// render.mjs: turn a broker manifest + secret store into runtime inputs for the
 // sibling containers, called by run.sh at session start.
 //
 //   - writes <store>/postfix.env (0600) with the real upstream SMTP credentials,
 //     consumed by the boky/postfix container via `docker run --env-file`
 //     (keeps secrets out of argv / the host process list),
-//   - prints non-secret facts to stdout for bash to `eval`:
+//   - prints two non-secret lines that run.sh greps (never evals):
 //       HAS_SMTP=0|1   HAS_HTTP=0|1
 //
 // Usage: render.mjs --store-dir <dir>
-import { readFileSync, writeFileSync, chmodSync } from "node:fs";
+import { writeFileSync, chmodSync } from "node:fs";
 import { resolve } from "node:path";
-import { opt, readStoreFile } from "./lib.mjs";
+import { opt, readJson, readStoreFile } from "./lib.mjs";
 
 const args = process.argv.slice(2);
 const STORE = resolve(opt(args, "--store-dir", "."));
 
-let manifest;
-try { manifest = JSON.parse(readFileSync(resolve(STORE, "broker.manifest.json"), "utf8")); }
-catch { console.log("HAS_SMTP=0\nHAS_HTTP=0"); process.exit(0); }
+const manifest = readJson(resolve(STORE, "broker.manifest.json"));
+if (!manifest) { console.log("HAS_SMTP=0\nHAS_HTTP=0"); process.exit(0); }
 
 const secrets = readStoreFile(resolve(STORE, "secrets.env"));
 

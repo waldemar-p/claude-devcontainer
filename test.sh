@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
-# test.sh — host-side test suite for claude-devcontainer.
-# Needs only bash, git and node — no Docker, Sysbox, sudo or network.
+# test.sh: host-side test suite for claude-devcontainer.
+# Needs only bash, git and node; no Docker, Sysbox, sudo or network.
 # Tests the real shipped code: setup.sh runs in --files-only mode, and the
 # generated scripts (git-guard.sh, start-docker.sh) are exercised directly.
 #
 # Usage: ./test.sh
+#
+# Checks pass args to `bash -c '...' _ "$arg"` single-quoted on purpose, so
+# the child shell expands them.
+# shellcheck disable=SC2016
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
 
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS + 1)); printf '  \e[0;32mok\e[0m   %s\n' "$*"; }
 fail() { FAIL=$((FAIL + 1)); printf '  \e[0;31mFAIL\e[0m %s\n' "$*"; }
-# check <description> <command...> — passes if the command exits 0
+# check <description> <command...>: passes if the command exits 0
 check()  { local desc="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$desc"; else fail "$desc"; fi; }
-# checkf <description> <command...> — passes if the command exits non-zero
+# checkf <description> <command...>: passes if the command exits non-zero
 checkf() { local desc="$1"; shift; if "$@" >/dev/null 2>&1; then fail "$desc"; else ok "$desc"; fi; }
 section() { printf '\n\e[0;34m── %s\e[0m\n' "$*"; }
 
@@ -30,11 +34,12 @@ export HOST_CLAUDE="$TMP/no-such-host-claude"
 # ── 1. Syntax and lint ────────────────────────────────────────────────────────
 section "Syntax & lint"
 
-for f in setup.sh run.sh aliases.sh test.sh; do
+for f in install.sh setup.sh run.sh aliases.sh test.sh; do
   check "bash -n $f" bash -n "$f"
 done
 if command -v shellcheck >/dev/null 2>&1; then
-  check "shellcheck setup.sh run.sh aliases.sh" shellcheck setup.sh run.sh aliases.sh
+  check "shellcheck install.sh setup.sh run.sh aliases.sh test.sh" \
+    shellcheck install.sh setup.sh run.sh aliases.sh test.sh
 else
   echo "  skip shellcheck (not installed)"
 fi
@@ -102,7 +107,7 @@ check "devcontainer.json mounts broker CA dir" \
 check "start-docker.sh trusts broker CA when present" \
   grep -q 'cdev-ca/mitmproxy-ca-cert.pem' "$DC/start-docker.sh"
 
-# ── 2d. Host methods (skills/commands/…) mounted read-only, if present ────────
+# ── 2a. Host methods (skills/commands/…) mounted read-only, if present ────────
 section "host-authored methods (read-only mounts)"
 
 METHOD_DIRS=(commands agents skills hooks output-styles)
@@ -119,7 +124,7 @@ done
 check "devcontainer.json still valid JSON" node -e \
   'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$DC/devcontainer.json"
 
-# None of the five exist on the host → none mounted (the common case).
+# None of the five exist on the host: none mounted (the common case).
 rm -rf "$METHC"; mkdir -p "$METHC"
 HOST_CLAUDE="$METHC" ./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
 for d in "${METHOD_DIRS[@]}"; do
@@ -135,7 +140,7 @@ checkf "host .claude.json never mounted"    grep -q 'target=/root/.claude/\.clau
 checkf "host .credentials.json never mounted" grep -q 'target=/root/.claude/\.credentials\.json' "$DC/devcontainer.json"
 checkf "host projects/ never mounted"       grep -q 'target=/root/.claude/projects'          "$DC/devcontainer.json"
 
-# ── 2d-ii. Host status-line binary mounted read-only at its host path ─────────
+# ── 2b. Host status-line binary mounted read-only at its host path ─────────
 section "host status line (read-only mount)"
 
 FAKEHOME="$TMP/fakehome"
@@ -147,7 +152,7 @@ HOME="$FAKEHOME" HOST_CLAUDE="$METHC" ./setup.sh --files-only --force --node-ver
 check "status-line binary mounted at its host path" \
   grep -qF "source=$FAKEHOME/bin/cs,target=$FAKEHOME/bin/cs,type=bind,readonly=true" "$DC/devcontainer.json"
 
-# A system command (or a missing binary) is never mounted — it would shadow the
+# A system command (or a missing binary) is never mounted, because it would shadow the
 # image's own binary.
 printf '{"statusLine":{"type":"command","command":"/usr/bin/env cs render"}}\n' > "$METHC/settings.json"
 HOME="$FAKEHOME" HOST_CLAUDE="$METHC" ./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
@@ -176,7 +181,7 @@ check "saved IPv4 nameservers baked into runArgs, IPv6/loopback dropped" node -e
 ' "$DC/devcontainer.json"
 rm -f "$DNS_CONF"
 
-# ── 2c2. Container network MTU pinning ───────────────────────────────────────
+# ── 2d. Container network MTU pinning ───────────────────────────────────────
 # A clamped mtu.conf (PPPoE DSL etc.) gets its own --network runArg; a plain
 # 1500 does not, since Docker's default bridge already behaves correctly then.
 section "container network MTU pinning"
@@ -194,7 +199,7 @@ checkf "plain 1500 MTU does not add a --network runArg" \
   grep -q -- '--network=cdev-net-' "$DC/devcontainer.json"
 rm -f "$MTU_CONF"
 
-# ── 2c3. Resource caps (--cpus / --memory runArgs) ───────────────────────────
+# ── 2e. Resource caps (--cpus / --memory runArgs) ───────────────────────────
 section "resource caps (--cpus / --memory)"
 
 ./setup.sh --files-only --force --node-version 22 --cpus 2 --memory 4g --project-dir "$PROJ" >/dev/null 2>&1
@@ -205,7 +210,7 @@ check "explicit --memory baked into runArgs" grep -q '"--memory=4g"' "$DC/devcon
 checkf "no --cpus cap by default"   grep -q -- '--cpus=' "$DC/devcontainer.json"
 checkf "no --memory cap by default" grep -q -- '--memory=' "$DC/devcontainer.json"
 
-# ── 2b. Build-dependency pinning (reproducible images) ───────────────────────
+# ── 2f. Build-dependency pinning (reproducible images) ───────────────────────
 section "build dependency pinning"
 
 check "Dockerfile pins claude-code via build arg" \
@@ -218,8 +223,18 @@ check "Dockerfile installs Node via signed apt repo" \
   grep -q 'signed-by=/etc/apt/keyrings/nodesource.asc' "$DC/Dockerfile"
 checkf "Dockerfile does not pipe the NodeSource setup script into bash" \
   grep -q 'deb.nodesource.com/setup_' "$DC/Dockerfile"
+checkf "Dockerfile installs no unpinned @latest package" grep -q '@latest' "$DC/Dockerfile"
+checkf "Dockerfile ARGs carry no second copy of the version defaults" \
+  grep -qE '^ARG (NODE|CLAUDE_CODE)_VERSION=' "$DC/Dockerfile"
 
-# ── 2c. Sysbox download is checksum-pinned (not "always latest") ──────────────
+# A re-run of setup (cdev-setup / --regen-config) keeps a pin that a rebuild
+# already bumped past the host's claude and the default, instead of downgrading.
+sed -i -E 's/("CLAUDE_CODE_VERSION": ")[^"]*"/\199.0.0"/' "$DC/devcontainer.json"
+./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+check "setup re-run keeps a newer existing Claude Code pin" \
+  grep -qF '"CLAUDE_CODE_VERSION": "99.0.0"' "$DC/devcontainer.json"
+
+# ── 2g. Sysbox download is checksum-pinned (not "always latest") ──────────────
 section "Sysbox checksum pinning"
 
 SYSBOX_PIN=$(sed -n 's/^SYSBOX_DEFAULT_VERSION="\(.*\)"/\1/p' setup.sh)
@@ -234,13 +249,13 @@ check "verify_checksum hard-fails on a pinned mismatch" \
 checkf "setup.sh does not auto-fetch the latest Sysbox release" \
   grep -q 'releases/latest' setup.sh
 
-# ── 2d. Summary box reflects the container-only login model ───────────────────
+# ── 2h. Summary box reflects the container-only login model ───────────────────
 section "summary box auth message"
 
 SUMMARY=$(./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" 2>&1)
 check  "summary shows the container-login instruction" \
-  bash -c 'printf "%s" "$1" | grep -q "log in once there"' _ "$SUMMARY"
-checkf "summary drops the stale host-sync auth message" \
+  bash -c 'printf "%s" "$1" | grep -q "Log in once there"' _ "$SUMMARY"
+checkf "summary does not mention host login sync" \
   bash -c 'printf "%s" "$1" | grep -q "synced into the container automatically"' _ "$SUMMARY"
 
 # ── 3. .gitignore amendment ───────────────────────────────────────────────────
@@ -272,7 +287,7 @@ if command -v setfacl >/dev/null 2>&1 \
   ACL=$(getfacl -pE "$PROJ" 2>/dev/null)
   check "grants the invoking user rwx"      grep -qx "user:$(id -un):rwx" <<<"$ACL"
   check "sets an inherited default entry"   grep -qx "default:user:$(id -un):rwx" <<<"$ACL"
-  # Files created after setup inherit it — that is the case the fix exists for.
+  # Files created after setup inherit it; that is the case the fix exists for.
   : > "$PROJ/acl-inherit-probe"
   check "new files inherit the user entry" \
     grep -qx "user:$(id -un):rwx" <<<"$(getfacl -pE "$PROJ/acl-inherit-probe" 2>/dev/null)"
@@ -378,7 +393,7 @@ check "status line tolerates a no-match log under errexit" \
 checkf "same line without the guard aborts (guard is required)" \
   bash -c 'set -euo pipefail; UP_LOG="'"$TMP/uplog"'"; '"${STATUS_LINE% || true}"'; echo reached'
 
-# ── 7. run.sh sync_claude_prefs (host prefs allowlist → host-only store) ──────
+# ── 7. run.sh sync_claude_prefs (host prefs allowlist to host-only store) ─────
 # Host ~/.claude is NEVER mounted into the container; run.sh copies an allowlist
 # of non-auth prefs (settings.json merged + CLAUDE.md) into the claude-home store
 # before the session. Exercise that function directly, host-only.
@@ -398,7 +413,7 @@ echo 'host memo'            > "$HOSTC/CLAUDE.md"
 cat > "$HOSTC/settings.json" <<'JSON'
 {"model":"opus","sandbox":{"enabled":true},"permissions":{"defaultMode":"plan","allow":["Bash(ls:*)"]},"enabledPlugins":{"ponytail@ponytail":true}}
 JSON
-# The container's OWN persistent login lives in the store — sync must not touch it.
+# The container's OWN persistent login lives in the store; sync must not touch it.
 echo '{"token":"CONTAINER"}' > "$STORE/.credentials.json"
 
 check  "sync runs" run_sync "$HOSTC" "$STORE"
@@ -418,7 +433,7 @@ check "settings merged: sandbox stripped, bypass forced, prefs kept" node -e '
   assert(s.enabledPlugins["ponytail@ponytail"] === true, "enabledPlugins lost (plugins would vanish from every container)");
 ' "$STORE/settings.json"
 
-# No host settings.json → minimal bypass settings are written
+# No host settings.json: minimal bypass settings are written
 rm "$HOSTC/settings.json" "$STORE/settings.json"
 run_sync "$HOSTC" "$STORE" >/dev/null 2>&1
 check "fallback settings written without host settings.json" node -e '
@@ -426,7 +441,7 @@ check "fallback settings written without host settings.json" node -e '
   if (s.permissions.defaultMode !== "bypassPermissions") process.exit(1);
 ' "$STORE/settings.json"
 
-# Malformed host settings.json → sync still succeeds, falls back to bypass settings
+# Malformed host settings.json: sync still succeeds, falls back to bypass settings
 printf '{"model":"opus", invalid json,,}' > "$HOSTC/settings.json"
 rm -f "$STORE/settings.json"
 check "sync survives a malformed host settings.json" run_sync "$HOSTC" "$STORE"
@@ -438,7 +453,7 @@ check "fallback settings written when host settings.json is invalid" node -e '
 # Regression: the container writes into the store as (mapped) root, leaving these
 # prefs files owned by root / unwritable in place. sync must still replace them by
 # renaming a temp over the target (needs dir write, not file write). Simulate the
-# unwritable-in-place file with mode 0444 — root would bypass it, so skip there.
+# unwritable-in-place file with mode 0444. Root would bypass it, so skip there.
 if [[ $EUID -ne 0 ]]; then
   cat > "$HOSTC/settings.json" <<'JSON'
 {"model":"opus","permissions":{"defaultMode":"plan"}}
@@ -464,7 +479,7 @@ echo '{"token":"CONTAINER"}' > "$INNER/.credentials.json"
 echo 'memory'                > "$INNER/projects/keep/file"
 
 SD="$TMP/start-docker-test.sh"
-# Stop before the git-hardening block — it would mount over this repo's real .git
+# Stop before the git-hardening block, which would mount over this repo's real .git
 sed -e "s|/root/.claude|$INNER|g" \
     -e '/Protect the host-shared .git directory/i exit 0' \
     "$DC/start-docker.sh" > "$SD"
@@ -484,7 +499,24 @@ check "pre-existing store settings.json survives the start" \
   grep -q '"keep"' "$INNER/settings.json"
 check "subdirectory survives the start" test -f "$INNER/projects/keep/file"
 
-# ── 7b. run.sh --logout clears the shared container login (host-side, no Docker)
+# ── 7b. run.sh bump_claude_code_version (--rebuild bumps the pinned build arg)
+section "run.sh bump_claude_code_version"
+
+BUMP=$(awk '/^bump_claude_code_version\(\) \{/,/^\}/' run.sh)
+FAKEBIN="$TMP/fake-npm"; mkdir -p "$FAKEBIN"
+run_bump() {  # run_bump <npm-output> <cfg>; npm is stubbed, no network
+  printf '#!/bin/sh\necho "%s"\n' "$1" > "$FAKEBIN/npm"; chmod +x "$FAKEBIN/npm"
+  PATH="$FAKEBIN:$PATH" bash -c "set -euo pipefail; info(){ :; }; warn(){ :; }; $BUMP"$'\n'"bump_claude_code_version \"\$1\"" _ "$2"
+}
+BCFG="$TMP/bump.json"
+cp "$DC/devcontainer.json" "$BCFG"   # the real generated format, not a fixture
+check "bump runs with a stubbed npm" run_bump "9.8.7" "$BCFG"
+check "pinned version is now 9.8.7" grep -qF '"CLAUDE_CODE_VERSION": "9.8.7"' "$BCFG"
+check "other build args untouched" grep -qF '"NODE_VERSION": "22"' "$BCFG"
+check "garbage npm output keeps the pin (and succeeds)" run_bump "npm ERR! offline" "$BCFG"
+check "pin unchanged after failed lookup" grep -qF '"CLAUDE_CODE_VERSION": "9.8.7"' "$BCFG"
+
+# ── 7c. run.sh --logout clears the shared container login (host-side, no Docker)
 section "run.sh --logout"
 
 LOGOUT_STORE="$XDG_CONFIG_HOME/claude-devcontainer/claude-home"
@@ -526,23 +558,42 @@ run_block() {  # run_block <workdir> <logfile>
     >/dev/null 2>&1
 }
 
-# Case 1: real .git directory with hooks + config → both masked read-only
+# Case 1: real .git directory with hooks + config: both masked read-only
 P1="$TMP/gitproj"; mkdir -p "$P1/.git/hooks"; echo '[core]' > "$P1/.git/config"
 run_block "$P1" "$TMP/mlog1"
 check "masks .git/hooks read-only"  grep -q "remount,ro,bind $P1/.git/hooks"  "$TMP/mlog1"
 check "masks .git/config read-only" grep -q "remount,ro,bind $P1/.git/config" "$TMP/mlog1"
 
-# Case 2: no .git → nothing mounted
+# Case 2: no .git, nothing mounted
 P2="$TMP/nogit"; mkdir -p "$P2"
 : > "$TMP/mlog2"; run_block "$P2" "$TMP/mlog2"
 checkf "no mount when .git is absent" test -s "$TMP/mlog2"
 
-# Case 3: .git is a file (worktree/submodule) → skipped, nothing mounted
+# Case 3: .git file pointing at a missing gitdir: nothing mounted
 P3="$TMP/worktree"; mkdir -p "$P3"; echo 'gitdir: /elsewhere' > "$P3/.git"
 : > "$TMP/mlog3"; run_block "$P3" "$TMP/mlog3"
-checkf "no mount when .git is a file" test -s "$TMP/mlog3"
+checkf "no mount when the .git file's gitdir is missing" test -s "$TMP/mlog3"
 
-# Idempotency: findmnt reports the target already ro → not re-masked
+# Case 3b: linked worktree (.git file pointing at a gitdir with commondir) masks the
+# shared common dir's hooks/config, plus the worktree gitdir's own.
+MAIN="$TMP/mainrepo"; WT="$TMP/linkedwt"
+mkdir -p "$MAIN/.git/hooks" "$MAIN/.git/worktrees/wt/hooks" "$WT"
+echo '[core]' > "$MAIN/.git/config"; echo '[core]' > "$MAIN/.git/worktrees/wt/config"
+echo '../..' > "$MAIN/.git/worktrees/wt/commondir"
+echo "gitdir: $MAIN/.git/worktrees/wt" > "$WT/.git"
+: > "$TMP/mlog3b"; run_block "$WT" "$TMP/mlog3b"
+check "worktree: masks the common dir's hooks" grep -q "remount,ro,bind $MAIN/.git/worktrees/wt/../../hooks" "$TMP/mlog3b"
+check "worktree: masks the common dir's config" grep -q "remount,ro,bind $MAIN/.git/worktrees/wt/../../config" "$TMP/mlog3b"
+check "worktree: masks its own gitdir hooks"   grep -q "remount,ro,bind $MAIN/.git/worktrees/wt/hooks" "$TMP/mlog3b"
+
+# Case 3c: submodule gitdirs under .git/modules/<name> are masked too
+P3C="$TMP/withsub"; mkdir -p "$P3C/.git/hooks" "$P3C/.git/modules/lib/hooks"
+echo '[core]' > "$P3C/.git/config"; echo '[core]' > "$P3C/.git/modules/lib/config"
+: > "$TMP/mlog3c"; run_block "$P3C" "$TMP/mlog3c"
+check "submodule: masks modules/<name>/hooks"  grep -q "remount,ro,bind $P3C/.git/modules/lib/hooks"  "$TMP/mlog3c"
+check "submodule: masks modules/<name>/config" grep -q "remount,ro,bind $P3C/.git/modules/lib/config" "$TMP/mlog3c"
+
+# Idempotency: findmnt reports the target already ro, so not re-masked
 cat > "$STUBBIN/findmnt" <<STUB
 #!/usr/bin/env bash
 echo "$P1/.git/hooks ro,bind"
@@ -556,9 +607,9 @@ checkf "idempotent: skips already read-only mounts" test -s "$TMP/mlog4"
 check "Dockerfile sets core.hooksPath to a disabled dir" \
   grep -q 'core.hooksPath /etc/git-hooks-disabled' "$DC/Dockerfile"
 
-# ── 9. broker: .env → brokered secrets (wizard.mjs, headless) ────────────────
-# Piping /dev/null makes every prompt take its default (SMTP→broker,
-# recipe-match→broker, secret-no-recipe→skip, plain→plain), so the interactive
+# ── 9. broker: .env to brokered secrets (wizard.mjs, headless) ──────────────
+# Piping /dev/null makes every prompt take its default (SMTP: broker,
+# recipe match: broker, secret without recipe: skip, plain: plain), so the interactive
 # wizard doubles as the headless converter.
 section "broker import (.env conversion)"
 
@@ -667,17 +718,24 @@ assert mi._render("Basic \${BASIC:api:VALUE}", "k") == "Basic " + base64.b64enco
 assert mi._render("Basic \${BASIC:VALUE:}", "s") == "Basic " + base64.b64encode(b"s:").decode()
 inj = mi.Injector(); inj.load()
 class Req:
-    def __init__(s, h): s.pretty_host = h; s.headers = {}
+    def __init__(s, h, pretty=None, scheme="https"):
+        s.host = h; s.pretty_host = pretty or h; s.scheme = scheme; s.headers = {}
 class Flow:
-    def __init__(s, h): s.request = Req(h)
+    def __init__(s, *a, **k): s.request = Req(*a, **k)
 f = Flow("api.stripe.com"); inj.request(f)
 assert f.request.headers.get("Authorization") == "Bearer sk_test_51AbcDEFreal0000"
 f = Flow("API.STRIPE.COM"); inj.request(f)
 assert f.request.headers.get("Authorization") == "Bearer sk_test_51AbcDEFreal0000"
 f = Flow("evil.com"); f.request.headers["Authorization"] = "Bearer brokered_stripe_placeholder"; inj.request(f)
 assert f.request.headers["Authorization"] == "Bearer brokered_stripe_placeholder"
+# Spoofed Host header: real destination evil.com, Host says api.stripe.com.
+f = Flow("evil.com", pretty="api.stripe.com"); inj.request(f)
+assert "Authorization" not in f.request.headers
+# Plaintext http to an allowlisted host never gets the secret either.
+f = Flow("api.stripe.com", scheme="http"); inj.request(f)
+assert "Authorization" not in f.request.headers
 PY
-  check "render templates + inject allowlisted + no-leak to evil.com" python3 "$TMP/addon_test.py"
+  check "render templates + inject allowlisted + no-leak (evil.com, spoofed Host, http)" python3 "$TMP/addon_test.py"
 else
   echo "  skip mitm addon test (python3 not installed)"
 fi
@@ -697,7 +755,7 @@ WEIRD_TOKEN=eyJ0longrandomtokenvalue1234567890
 EMPTY=
 ENV
 
-# EOF on stdin → every prompt takes its default (broker recipe matches + SMTP,
+# EOF on stdin: every prompt takes its default (broker recipe matches + SMTP,
 # leave secret-with-no-recipe skipped, config plain).
 WOUT=$(node broker/wizard.mjs --env "$WP/.env" --store-dir "$WS" --project wiz </dev/null)
 check "wizard surfaces every .env var (incl. config + empty)" bash -c '
@@ -766,7 +824,7 @@ check "restore --force overwrites the store from the backup" bash -c '
   ./run.sh --broker-restore --force --project-dir "$1" >/dev/null 2>&1
   grep -qx "STRIPE_SECRET_KEY=sk_test_51AbcDEFreal0000" "$2/secrets.env"' _ "$BPROJ" "$BSTORE"
 
-# Lost primary → restore repopulates it.
+# Lost primary: restore repopulates it.
 rm -f "$BSTORE/secrets.env"
 check "restore repopulates a lost store" bash -c '
   ./run.sh --broker-restore --project-dir "$1" >/dev/null 2>&1
@@ -790,10 +848,13 @@ check "sidecar names include the project" \
   bash -c 'PROJECT_DIR=/x PROJECT_NAME=demo; source "$1"; [[ "$(broker_mitm_name)" == cdev-mitm-demo-* && "$(broker_smtp_name)" == cdev-smtp-demo-* ]]' _ "$SFNS"
 
 printf 'STRIPE_SECRET_KEY=sk_test_CHANGED\nAPP_ENV=local\n' > "$BSTORE/secrets.env"
+# shellcheck source=/dev/null
 ( PROJECT_DIR="$(realpath "$BPROJ")" PROJECT_NAME=bkproj; source "$SFNS"; broker_backup_sync ) >/dev/null 2>&1
 check "sync updates the backup when the store changes" grep -qx 'STRIPE_SECRET_KEY=sk_test_CHANGED' "$BBACK/secrets.env"
 
 : > "$BSTORE/secrets.env"   # primary now empty/lost
+# PROJECT_NAME is read by the sourced helpers.
+# shellcheck source=/dev/null disable=SC2034
 SYNC_OUT=$( PROJECT_DIR="$(realpath "$BPROJ")" PROJECT_NAME=bkproj; source "$SFNS"; broker_backup_sync 2>&1 )
 check "sync warns when the primary store is lost" grep -q 'WARN:' <<<"$SYNC_OUT"
 check "sync preserves the backup when the primary is lost" grep -qx 'STRIPE_SECRET_KEY=sk_test_CHANGED' "$BBACK/secrets.env"

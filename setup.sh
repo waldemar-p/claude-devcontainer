@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# setup.sh — one-time setup: installs Sysbox on the host and writes devcontainer
-# files into a target project directory.
+# setup.sh: one-time setup. Installs Sysbox on the host and writes a project's
+# container definition into the host-only store (outside the project tree).
 #
 # Supported host distros: Debian/Ubuntu, Fedora/RHEL/Rocky/AlmaLinux, Arch/Manjaro.
 # The devcontainer image itself is always Ubuntu 24.04 (predictable, Sysbox-tested).
@@ -32,9 +32,9 @@ MEMORY=""            # optional --memory cap for runArgs (docker run --memory); 
 STD_PORTS=(3000 3001 4200 5000 5173 8000 8080 8888 9000)
 NODE_VERSION=""      # empty = auto-detect from host
 SYSBOX_VERSION=""    # empty = use the pinned default
-CLAUDE_CODE_VERSION=""  # empty = auto-detect from host, else pinned default
+CLAUDE_CODE_VERSION=""  # newest of: existing pin, host claude, pinned default
 FORCE=false
-FILES_ONLY=false     # true = write .devcontainer/ files only, skip host install
+FILES_ONLY=false     # true = write the container definition only, skip host install
 ALLOW_UNVERIFIED_SYSBOX=false  # opt-in to install a Sysbox .deb/.rpm with no checksum
 
 # ── Argument parsing ──────────────────────────────────────────────────────────
@@ -99,7 +99,7 @@ err()     { printf '\e[0;31m[err]\e[0m %s\n' "$*" >&2; exit 1; }
 # Repo-pinned SHA256 checksums for the default Sysbox release, keyed by artifact
 # filename. Committed here on purpose: verifying against a checksum fetched from
 # the same server as the download gives no protection if that server (or the
-# path to it) is compromised — an attacker would serve a matching hash. A hash
+# path to it) is compromised: an attacker would serve a matching hash. A hash
 # committed to this repo is independent of the download path. Update together
 # with SYSBOX_DEFAULT_VERSION.
 declare -A SYSBOX_SHA256=(
@@ -109,12 +109,11 @@ declare -A SYSBOX_SHA256=(
 
 # verify_checksum <file> <url> <artifact-name>
 # If <artifact-name> is pinned in SYSBOX_SHA256 (the default release), the check
-# is STRICT — a mismatch is fatal, never skipped. For an overridden version with
+# is STRICT: a mismatch is fatal, never skipped. For an overridden version with
 # no repo-pinned hash, fall back to the upstream .sha256 sidecar when published,
 # and warn-and-continue only if there is none.
 verify_checksum() {
-  local file="$1" url="$2"
-  local name="${3:-$(basename "$url")}"
+  local file="$1" url="$2" name="$3"
   local actual; actual=$(sha256sum "$file" | awk '{print $1}')
 
   if [[ -n "${SYSBOX_SHA256[$name]:-}" ]]; then
@@ -161,7 +160,7 @@ if [[ "$FILES_ONLY" == false ]]; then
   command -v curl >/dev/null 2>&1 \
     || err "curl is not installed. Install it first: sudo apt-get install curl"
   [[ -f /etc/os-release ]] \
-    || err "/etc/os-release not found — cannot detect Linux distribution."
+    || err "/etc/os-release not found. Cannot detect Linux distribution."
 fi
 [[ -d "$PROJECT_DIR" ]] \
   || err "Project directory does not exist: $PROJECT_DIR"
@@ -193,7 +192,7 @@ if [[ -z "$NODE_VERSION" ]]; then
     info "Detected Node.js ${NODE_VERSION} on host."
   else
     NODE_VERSION=22
-    warn "node not found on host — defaulting to Node.js ${NODE_VERSION}. Override with --node-version."
+    warn "node not found on host. Defaulting to Node.js ${NODE_VERSION}. Override with --node-version."
   fi
 fi
 [[ "$NODE_VERSION" =~ ^[0-9]+$ ]] \
@@ -201,29 +200,18 @@ fi
 [[ "$NODE_VERSION" -ge 18 ]] \
   || warn "Node.js ${NODE_VERSION} is end-of-life. Consider 20 or 22 (--node-version 22)."
 
-# ── 1b. Claude Code version (auto-detect from host, pinned fallback) ──────────
-# Pinned into the image as a build arg so rebuilds are reproducible instead of
-# silently pulling whatever npm currently calls "latest". run.sh's daily update
-# check nudges `cdev-rebuild` when a newer release ships.
-CLAUDE_CODE_DEFAULT_VERSION="2.1.185"
-if [[ -z "$CLAUDE_CODE_VERSION" ]] && command -v claude >/dev/null 2>&1; then
-  CLAUDE_CODE_VERSION=$(claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-  [[ -n "$CLAUDE_CODE_VERSION" ]] && info "Detected Claude Code ${CLAUDE_CODE_VERSION} on host."
-fi
-[[ -n "$CLAUDE_CODE_VERSION" ]] || CLAUDE_CODE_VERSION="$CLAUDE_CODE_DEFAULT_VERSION"
-[[ "$CLAUDE_CODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-  || err "Invalid Claude Code version: $CLAUDE_CODE_VERSION (expected x.y.z)"
-
 # ── 2. Sysbox version (pinned default with a repo-tracked checksum) ───────────
 # The default is PINNED, not "latest", so the download can be verified against a
 # checksum committed to this repo (SYSBOX_SHA256 above). run.sh's daily update
 # check still notifies when a newer release exists; install it with
-# --sysbox-version (verified via the upstream sidecar if published, else
-# best-effort — see verify_checksum).
+# --sysbox-version, which reinstalls over a different installed version
+# (verified via the upstream sidecar if published; see verify_checksum).
 # 0.7.1 is the floor for Docker 29+: earlier Sysbox rejects the `time` namespace
 # Docker 29 puts in the OCI spec, so every container fails to start with
 # `namespace {"time" ""} does not exist` (nestybox/sysbox#1011).
 SYSBOX_DEFAULT_VERSION="0.7.1"
+SYSBOX_VERSION_EXPLICIT=false
+[[ -n "$SYSBOX_VERSION" ]] && SYSBOX_VERSION_EXPLICIT=true
 [[ -n "$SYSBOX_VERSION" ]] || SYSBOX_VERSION="$SYSBOX_DEFAULT_VERSION"
 [[ "$SYSBOX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
   || err "Invalid Sysbox version: $SYSBOX_VERSION (expected x.y.z format)"
@@ -235,38 +223,18 @@ if [[ "$FILES_ONLY" == false ]]; then
 # shellcheck source=/dev/null
 source /etc/os-release
 DISTRO_ID="${ID:-unknown}"
-DISTRO_LIKE="${ID_LIKE:-}"
 
-is_debian_family() {
-  case "$DISTRO_ID" in
-    ubuntu|debian|linuxmint|pop|elementary|kali|raspbian|neon) return 0 ;;
-  esac
-  [[ "$DISTRO_LIKE" == *debian* || "$DISTRO_LIKE" == *ubuntu* ]]
-}
-
-is_rpm_family() {
-  case "$DISTRO_ID" in
-    fedora|rhel|centos|rocky|almalinux|ol|amzn) return 0 ;;
-  esac
-  [[ "$DISTRO_LIKE" == *rhel* || "$DISTRO_LIKE" == *fedora* || "$DISTRO_LIKE" == *centos* ]]
-}
-
-is_arch_family() {
-  case "$DISTRO_ID" in
-    arch|manjaro|endeavouros|garuda|artix|cachyos) return 0 ;;
-  esac
-  [[ "$DISTRO_LIKE" == *arch* ]]
-}
-
-if   is_debian_family; then PKG_FAMILY="deb"
-elif is_rpm_family;    then PKG_FAMILY="rpm"
-elif is_arch_family;   then PKG_FAMILY="arch"
-else
-  err "Unsupported distro: $DISTRO_ID
+# Derivatives (Mint, Pop, Rocky, Alma, Manjaro, CachyOS, …) name their parent in
+# ID_LIKE, so matching the family IDs covers them.
+case " ${DISTRO_ID} ${ID_LIKE:-} " in
+  *" debian "*|*" ubuntu "*)              PKG_FAMILY="deb"  ;;
+  *" fedora "*|*" rhel "*|*" centos "*)   PKG_FAMILY="rpm"  ;;
+  *" arch "*)                             PKG_FAMILY="arch" ;;
+  *) err "Unsupported distro: $DISTRO_ID
 Sysbox officially supports Debian/Ubuntu and RPM-based distros.
 Arch Linux is supported via the community AUR package (unofficial).
-See: https://github.com/nestybox/sysbox/blob/master/docs/user-guide/install-package.md"
-fi
+See: https://github.com/nestybox/sysbox/blob/master/docs/user-guide/install-package.md" ;;
+esac
 
 ARCH_RAW=$(uname -m)
 case "$ARCH_RAW" in
@@ -294,7 +262,7 @@ mkdir -p "${BROKER_STORE}/mitmproxy"
 
 # ── 3c-i. Host-owned container definition (must match run.sh container_dir) ────
 # The devcontainer.json, Dockerfile and the scripts baked into the image live
-# HERE — outside the project tree — not in the agent-writable workspace. run.sh
+# HERE, outside the project tree, not in the agent-writable workspace. run.sh
 # launches with `--override-config "${CONTAINER_DIR}/devcontainer.json"`, so a
 # rogue agent rewriting an in-workspace .devcontainer/ (initializeCommand on the
 # host, dropping --runtime=sysbox-runc, mounting the host root, …) has no effect:
@@ -302,21 +270,43 @@ mkdir -p "${BROKER_STORE}/mitmproxy"
 # devcontainer.json location, so the COPY sources are host-owned too.
 CONTAINER_DIR="${BROKER_STORE}/container"
 
+# ── 3c-ii. Claude Code version ───────────────────────────────────────────────
+# Pinned into the image as a build arg so rebuilds are reproducible instead of
+# silently pulling whatever npm currently calls "latest". `cdev-rebuild` bumps
+# the pin to npm's latest before building. Re-running setup takes the newest of
+# the existing pin, the host's claude, and the default, so it never downgrades
+# a pin a rebuild already bumped.
+CLAUDE_CODE_DEFAULT_VERSION="2.1.185"
+if [[ -z "$CLAUDE_CODE_VERSION" ]]; then
+  _cc_candidates=("$CLAUDE_CODE_DEFAULT_VERSION")
+  _cc_pin=$(sed -nE 's/.*"CLAUDE_CODE_VERSION": "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' \
+    "${CONTAINER_DIR}/devcontainer.json" 2>/dev/null || true)
+  [[ -n "$_cc_pin" ]] && _cc_candidates+=("$_cc_pin")
+  if command -v claude >/dev/null 2>&1; then
+    _cc_host=$(claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+    [[ -n "$_cc_host" ]] && _cc_candidates+=("$_cc_host")
+  fi
+  CLAUDE_CODE_VERSION=$(printf '%s\n' "${_cc_candidates[@]}" | sort -V | tail -1)
+fi
+[[ "$CLAUDE_CODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+  || err "Invalid Claude Code version: $CLAUDE_CODE_VERSION (expected x.y.z)"
+info "Claude Code: ${CLAUDE_CODE_VERSION}"
+
 # ── 3d. Shared container Claude home (host-only; must match run.sh CLAUDE_HOME_STORE)
 # The container's OWN persistent Claude login lives here, mounted read-write at
 # /root/.claude. Shared across every project so you log in once. Decoupled from
-# the host's own OAuth grant — its token refresh / logout never touches the host's.
+# the host's own OAuth grant: its token refresh / logout never touches the host's.
 CLAUDE_HOME_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/claude-home"
 mkdir -p "${CLAUDE_HOME_STORE}"
 
-# ── 3d-i. Shared npm cache (host-only, global — not scoped per project) ──────
+# ── 3d-i. Shared npm cache (host-only, global, not per project) ──────────
 # npm's cache dir for the root user (remoteUser is root; the Dockerfile installs
 # Node + runs `npm install -g @anthropic-ai/claude-code`, and postCreateCommand
 # runs `npm install`). Shared across every project, exactly like
 # CLAUDE_HOME_STORE above, so a package fetched once is cached for every other
 # project too. npm verifies each cached tarball's integrity hash before reuse,
-# so cross-project sharing is not a poisoning vector — only a disk-growth
-# consideration, same as the other global stores here.
+# so one project cannot poison another through the cache. The cost is disk
+# growth, as with the other global stores here.
 NPM_CACHE_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/npm-cache"
 mkdir -p "${NPM_CACHE_STORE}"
 
@@ -330,7 +320,7 @@ mkdir -p "${PLAYWRIGHT_CACHE_STORE}"
 
 # ── 3e. Host-authored methods, mounted read-only (see README "Session isolation")
 # Named exception to "host ~/.claude never enters the container": these five
-# dirs only, one at a time, read-only, never the ~/.claude root — so auth/
+# dirs only, one at a time, read-only, never the ~/.claude root, so auth/
 # session files are never reachable this way. Skipped if absent, so a host
 # without them gets no mount (and no dir created on the host).
 # plugins/ excluded: already shared via CLAUDE_HOME_STORE + settings.json, and
@@ -347,7 +337,7 @@ done
 # Some skill managers store skill content in ~/.agents/skills and leave only a
 # relative symlink (../../.agents/skills/<name>) under ~/.claude/skills. Mount
 # the same host path at the same container path so those symlinks still
-# resolve — otherwise they're dangling inside the container (~/.agents is
+# resolve. Otherwise they're dangling inside the container (~/.agents is
 # never mounted anywhere else).
 HOST_AGENTS_SKILLS="${HOME}/.agents/skills"
 if [[ -d "${HOST_AGENTS_SKILLS}" ]]; then
@@ -355,7 +345,7 @@ if [[ -d "${HOST_AGENTS_SKILLS}" ]]; then
     "${HOST_AGENTS_SKILLS}")
 fi
 
-# keybindings.json is a single file, not one of CLAUDE_METHOD_DIRS above — mount
+# keybindings.json is a single file, not one of CLAUDE_METHOD_DIRS above. Mount
 # it the same read-only way so host keybinding customizations apply in the
 # container too.
 if [[ -f "${HOST_CLAUDE}/keybindings.json" ]]; then
@@ -365,7 +355,7 @@ fi
 
 # The host status line (e.g. claude-statusbar's `cs`) is a host binary that the
 # copied settings.json names by absolute path, so the container needs that exact
-# path to exist — mount the binary read-only at the same path it has on the host.
+# path to exist. Mount the binary read-only at the same path it has on the host.
 # Only paths under $HOME qualify: a system path (`bash -c …`, /usr/bin/…) would
 # shadow a binary the image already provides.
 if [[ -f "${HOST_CLAUDE}/settings.json" ]] && command -v node >/dev/null 2>&1; then
@@ -391,14 +381,14 @@ if [[ "$FILES_ONLY" == false ]]; then
   info "Distro  : $DISTRO_ID ($PKG_FAMILY, $ARCH_RAW)"
   info "Node.js : $NODE_VERSION  |  Sysbox : $SYSBOX_VERSION  |  Ports : standard set${PORT:+ + $PORT} → free host ports"
 else
-  info "Node.js : $NODE_VERSION  |  Ports : standard set${PORT:+ + $PORT} → free host ports  (files-only mode — host install skipped)"
+  info "Node.js : $NODE_VERSION  |  Ports : standard set${PORT:+ + $PORT} → free host ports  (files-only mode, host install skipped)"
 fi
 
 # ── 4. Install Sysbox on the host (skipped if already present) ────────────────
 
 # Releases live on GitHub. Upstream dropped the `-0` build suffix from artifact
-# names in v0.6.7, so probe the current name first and fall back to the older one
-# — that keeps --sysbox-version working across the rename.
+# names in v0.6.7, so probe the current name first and fall back to the older one,
+# which keeps --sysbox-version working across the rename.
 install_sysbox_deb() {
   local base="https://github.com/nestybox/sysbox/releases/download/v${SYSBOX_VERSION}"
   local deb url=""
@@ -421,7 +411,7 @@ install_sysbox_rpm() {
   local rpm="sysbox-ce-${SYSBOX_VERSION}-0.linux.${RPM_ARCH}.rpm"
   local url="https://github.com/nestybox/sysbox/releases/download/v${SYSBOX_VERSION}/${rpm}"
   curl -fsIL -o /dev/null "$url" \
-    || err "Sysbox ${SYSBOX_VERSION} publishes .deb packages only — no RPM for ${RPM_ARCH}.
+    || err "Sysbox ${SYSBOX_VERSION} publishes .deb packages only, no RPM for ${RPM_ARCH}.
 Build from source: https://github.com/nestybox/sysbox/blob/master/docs/developers-guide/build.md"
   local tmp; tmp=$(mktemp --suffix=.rpm)
   trap 'rm -f "$tmp"' RETURN
@@ -476,7 +466,7 @@ restart_docker() {
 }
 
 # IPv4 nameservers to pin for containers: the default saved by install.sh, else
-# the live host resolver. IPv6/link-local/loopback are dropped — inheriting them
+# the live host resolver. IPv6/link-local/loopback are dropped, because inheriting them
 # breaks DNS inside the container's network namespace.
 _dns_servers() {
   local conf="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/dns.conf"
@@ -492,7 +482,7 @@ _dns_servers() {
 # Pin the same IPv4 nameservers as Docker's daemon-wide DNS, so IMAGE BUILDS
 # resolve too. The container's runArgs --dns only covers the runtime container;
 # `docker build` uses the daemon's DNS, which is the (possibly poisoned) host
-# resolv.conf otherwise — that's what hangs a build for minutes on a dead
+# resolv.conf otherwise. That's what hangs a build for minutes on a dead
 # IPv6 link-local nameserver. Merges into /etc/docker/daemon.json (other keys
 # preserved) and restarts Docker only when the value actually changes.
 pin_docker_dns() {
@@ -513,7 +503,7 @@ pin_docker_dns() {
   info "Pinning Docker daemon DNS for image builds: ${servers}  (→ ${daemon})"
   if [[ "$FORCE" != true ]]; then
     read -rp "Write it and restart Docker now? Running containers will stop. [y/N] " _c
-    [[ "${_c,,}" == y* ]] || { warn "Skipped daemon DNS pin — image builds may hang on DNS until set."; return 0; }
+    [[ "${_c,,}" == y* ]] || { warn "Skipped daemon DNS pin. Image builds may hang on DNS until set."; return 0; }
   fi
   printf '%s' "$merged" | sudo tee "$daemon" >/dev/null \
     || { warn "Could not write ${daemon}; skipping."; return 0; }
@@ -522,13 +512,13 @@ pin_docker_dns() {
 }
 
 # Sysbox's post-install script restarts Docker to apply new network parameters.
-# It requires ALL containers to be removed — including stopped ones — because
+# It requires ALL containers to be removed, including stopped ones, because
 # even stopped containers hold network metadata that conflicts with Sysbox's
 # network reconfiguration. This is a hard requirement of the Sysbox installer
 # (it runs: docker rm $(docker ps -a -q) -f).
 #
 # Data safety: named volumes (Docker volumes) and bind mounts are NOT touched
-# by docker rm — only each container's ephemeral writable layer is lost. Tools
+# by docker rm; only each container's ephemeral writable layer is lost. Tools
 # that keep persistent data in named volumes (ddev, for example) recreate their
 # containers cleanly afterwards with all data intact.
 remove_containers_for_sysbox() {
@@ -538,7 +528,7 @@ remove_containers_for_sysbox() {
 
   warn "Sysbox requires ALL containers to be removed before Docker can restart."
   warn "Named volumes (database data, etc.) and bind-mounted project files are safe."
-  warn "Only ephemeral container layers are lost — recreate them afterwards (e.g. 'ddev start')."
+  warn "Only ephemeral container layers are lost. Recreate them afterwards (e.g. 'ddev start')."
   echo ""
   warn "Containers to be removed:"
   docker ps -a --format "  {{.ID}}  {{.Names}}  {{.Status}}" 2>/dev/null || true
@@ -555,7 +545,7 @@ remove_containers_for_sysbox() {
 
   # ddev: use its own shutdown command for a clean project unwind
   if command -v ddev >/dev/null 2>&1; then
-    info "ddev detected — running ddev poweroff..."
+    info "ddev detected. Running ddev poweroff..."
     ddev poweroff 2>/dev/null || true
   fi
 
@@ -567,16 +557,26 @@ remove_containers_for_sysbox() {
     docker rm -f $all
   fi
 
-  info "Containers removed. Named volumes intact — recreate your containers (e.g. 'ddev start')."
+  info "Containers removed. Named volumes intact. Recreate your containers (e.g. 'ddev start')."
 }
 
+SYSBOX_INSTALLED=""
+command -v sysbox-runc >/dev/null 2>&1 \
+  && SYSBOX_INSTALLED=$(sysbox-runc --version 2>/dev/null | awk '/^\tversion:/{print $2}')
+
 if [[ "$FILES_ONLY" == true ]]; then
-  info "Files-only mode — skipping Sysbox host install."
-elif docker info 2>/dev/null | grep -q "sysbox-runc"; then
-  success "Sysbox already registered with Docker — skipping host install."
+  info "Files-only mode. Skipping the Sysbox host install."
+elif docker info 2>/dev/null | grep -q "sysbox-runc" \
+     && ! [[ "$SYSBOX_VERSION_EXPLICIT" == true && "$PKG_FAMILY" != arch \
+             && -n "$SYSBOX_INSTALLED" && "$SYSBOX_INSTALLED" != "$SYSBOX_VERSION" ]]; then
+  success "Sysbox ${SYSBOX_INSTALLED:-} already registered with Docker. Skipping host install."
 else
   remove_containers_for_sysbox
-  info "Sysbox not found — installing Sysbox CE ${SYSBOX_VERSION}..."
+  if [[ -n "$SYSBOX_INSTALLED" ]]; then
+    info "Replacing Sysbox CE ${SYSBOX_INSTALLED} with ${SYSBOX_VERSION}..."
+  else
+    info "Sysbox not found. Installing Sysbox CE ${SYSBOX_VERSION}..."
+  fi
   case "$PKG_FAMILY" in
     deb)  install_sysbox_deb  ;;
     rpm)  install_sysbox_rpm  ;;
@@ -605,7 +605,7 @@ fi
 
 if [[ -d "$CONTAINER_DIR" ]]; then
   if [[ "$FORCE" == true ]]; then
-    warn "Container definition already exists — overwriting (--force)."
+    warn "Container definition already exists. Overwriting (--force)."
   else
     warn "Container definition already exists for ${PROJECT_NAME} (${CONTAINER_DIR})"
     read -rp "Overwrite existing container files? [y/N] " CONFIRM
@@ -619,7 +619,7 @@ mkdir -p "$CONTAINER_DIR"
 # The container runs as root with no .gitconfig, so without this every
 # `git commit` inside the container fails with "Please tell me who you are".
 # Captured at setup time from the project (falls back to global config) and
-# passed as env vars — git reads GIT_AUTHOR_*/GIT_COMMITTER_* directly.
+# passed as env vars; git reads GIT_AUTHOR_*/GIT_COMMITTER_* directly.
 
 # Escape for a JSON string literal: backslash, then double-quote.
 json_escape() {
@@ -642,7 +642,7 @@ if [[ -n "$GIT_NAME" && -n "$GIT_EMAIL" ]]; then
 JSON
 )
 else
-  warn "No git user.name/user.email found on host — commits inside the container will need a manual identity."
+  warn "No git user.name/user.email found on host. Commits inside the container will need a manual identity."
 fi
 
 # ── 6. devcontainer.json ──────────────────────────────────────────────────────
@@ -650,18 +650,18 @@ fi
 # $CLAUDE_CODE_VERSION, $APP_PORTS_JSON, $VOLUME_NAME, $BROKER_STORE,
 # $CLAUDE_HOME_STORE, $METHOD_MOUNTS_JSON and $GIT_ENV_JSON into absolute,
 # host-owned values.
-# remoteUser: "root" — required so Claude Code can manage the inner Docker daemon.
+# remoteUser: "root" is required so Claude Code can manage the inner Docker daemon.
 # Sysbox provides host isolation, so container-root does not mean host-root.
-# Host ~/.claude root is NOT mounted (own login, no host auth/transcripts) —
+# Host ~/.claude root is NOT mounted (own login, no host auth/transcripts),
 # except $METHOD_MOUNTS_JSON above, the named read-only method dirs.
 
 info "Writing devcontainer.json..."
 
-# Publish the standard port set (plus any --port extra) via "appPort" — which the
+# Publish the standard port set (plus any --port extra) via "appPort", which the
 # devcontainer CLI honors (it maps to `docker -p`). "forwardPorts" is a VS Code-only
 # feature the CLI ignores, so it is NOT used here. The host port is left empty
 # ("127.0.0.1::3000"), so Docker assigns a free ephemeral host port per container
-# port — that lets several projects run at once without clashing on fixed host
+# port, which lets several projects run at once without clashing on fixed host
 # ports. `run.sh` prints the actual mapping each session. The explicit 127.0.0.1
 # keeps publishing loopback-only (docker -p defaults to 0.0.0.0).
 _app_ports=("${STD_PORTS[@]}")
@@ -680,7 +680,7 @@ while IFS= read -r _ip; do
 done < <(_dns_servers)
 
 # Some connections (PPPoE DSL, some VPNs) have a real path MTU below Ethernet's
-# 1500, which Docker's default bridge doesn't know about — TCP then hangs on
+# 1500, which Docker's default bridge doesn't know about. TCP then hangs on
 # anything past a few small packets instead of failing fast. install.sh probes
 # this into mtu.conf; only when it found actual clamping (not plain 1500) does
 # the container get its own network at that MTU (created by run.sh) instead of
@@ -692,7 +692,7 @@ if [[ -r "$MTU_CONF" ]] && ! grep -qx 1500 "$MTU_CONF"; then
 fi
 
 # Optional static resource caps baked into runArgs (docker run --cpus/--memory).
-# Unset (default) = no cap — completely unlimited, matching today's behavior.
+# Unset (default): no cap.
 CPUS_RUNARGS_JSON=""
 [[ -n "$CPUS" ]] && CPUS_RUNARGS_JSON=$(printf ',\n    "--cpus=%s"' "$CPUS")
 MEMORY_RUNARGS_JSON=""
@@ -730,14 +730,15 @@ ${APP_PORTS_JSON}
 EOF
 
 # ── 7. Dockerfile ─────────────────────────────────────────────────────────────
-# Uses <<'EOF' (quoted) so bash expands nothing — Docker resolves ARG NODE_VERSION
+# Uses <<'EOF' (quoted) so bash expands nothing: Docker resolves ARG NODE_VERSION
 # and the shell inside RUN resolves $(dpkg --print-architecture) etc. at build time.
 
 info "Writing Dockerfile..."
 cat > "${CONTAINER_DIR}/Dockerfile" <<'EOF'
 FROM ubuntu:24.04
-ARG NODE_VERSION=22
-ARG CLAUDE_CODE_VERSION=2.1.185
+# Both passed from devcontainer.json build args (setup.sh owns the values).
+ARG NODE_VERSION
+ARG CLAUDE_CODE_VERSION
 ENV DEBIAN_FRONTEND=noninteractive
 # Tell Claude Code this is an isolated sandbox environment, allowing
 # bypassPermissions mode to work even though the container runs as root.
@@ -745,12 +746,12 @@ ENV DEBIAN_FRONTEND=noninteractive
 ENV IS_SANDBOX=1
 # Relocate .claude.json (the OAuth session) from $HOME into the already-shared
 # /root/.claude bind mount, so logging in once in any container makes every
-# other container (same or different project) already logged in — using this
+# other container (same or different project) already logged in, using this
 # store's OWN grant, never the host's ~/.claude (which is never mounted).
 ENV CLAUDE_CONFIG_DIR=/root/.claude
 # Claude Code's own auto-updater self-modifies the global npm install at
-# runtime, defeating the version pin above (reproducible images) and — if a
-# container is killed mid-update — corrupting the install (bin/claude.exe left
+# runtime, defeating the version pin above (reproducible images) and, if a
+# container is killed mid-update, corrupting the install (bin/claude.exe left
 # as the pre-postinstall stub, /usr/bin/claude symlink gone). Disable it.
 ENV DISABLE_AUTOUPDATER=1
 
@@ -773,7 +774,7 @@ RUN apt-get update && apt-get install -y ca-certificates curl gnupg lsb-release 
 
 # ── Node.js via the NodeSource signed apt repo (version from build arg) ───────
 # Mirrors the Docker CE setup above: add the key to a keyring and pin the repo
-# with signed-by so apt verifies signatures — instead of piping NodeSource's
+# with signed-by so apt verifies signatures, instead of piping NodeSource's
 # setup script straight into bash.
 RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
        -o /etc/apt/keyrings/nodesource.asc \
@@ -786,10 +787,11 @@ RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
   && rm -rf /var/lib/apt/lists/*
 
 # ── Playwright system deps (for the Playwright MCP server) ────────────────────
-# OS-level libraries Chromium needs (fonts, gtk, nss, …) only — not the browser
+# OS-level libraries Chromium needs (fonts, gtk, nss, …) only, not the browser
 # binary itself, which downloads lazily on first use into ~/.cache/ms-playwright,
 # a bind-mounted host cache (PLAYWRIGHT_CACHE_STORE) so it survives rebuilds.
-RUN npx -y playwright@latest install-deps chromium \
+# Pinned like the rest of the image. Bump after testing: npm info playwright version
+RUN npx -y playwright@1.64.1 install-deps chromium \
   && rm -rf /var/lib/apt/lists/*
 
 # ── Claude Code CLI (version pinned via build arg for reproducible images) ────
@@ -801,7 +803,7 @@ RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
 #   '*' is fine here because Sysbox isolates the whole container anyway.
 # - core.hooksPath -> empty dir (layer A): repo hooks in .git/hooks do NOT run
 #   for commits made inside the container, and the agent can't rely on hooks.
-#   Best-effort — a repo-local core.hooksPath can override this; the hard stop
+#   Best-effort: a repo-local core.hooksPath can override this; the hard stop
 #   against hook write-through to the host is the read-only .git/hooks mask
 #   applied at container start (see start-docker.sh).
 RUN git config --system --add safe.directory '*' \
@@ -813,7 +815,7 @@ RUN git config --system --add safe.directory '*' \
 # which rejects `push` and execs the real git for everything else. A wrapper
 # instead of a pre-push hook because hooks are bypassed by `git push
 # --no-verify`. This is a guardrail against the agent pushing on its own, not
-# a security boundary — the hard layer is that no push credentials (SSH keys,
+# a security boundary. The hard layer is that no push credentials (SSH keys,
 # .git-credentials, credential helpers) ever enter the container.
 COPY git-guard.sh /usr/local/bin/git
 RUN chmod 0755 /usr/local/bin/git
@@ -825,15 +827,6 @@ RUN chmod 0755 /usr/local/bin/git
 # source is host-owned too.
 COPY start-docker.sh /usr/local/bin/cdev-start
 RUN chmod 0755 /usr/local/bin/cdev-start
-
-# ── Claude settings: bypassPermissions only inside this container ────────────
-# Baked into the image at ~/.claude/settings.json so it never leaks to the
-# project's .claude/settings.local.json or affects Claude on the host.
-# All tool calls are auto-approved inside this container — Sysbox is the
-# security perimeter, not Claude's permission prompts.
-RUN mkdir -p /root/.claude \
-  && printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' \
-       > /root/.claude/settings.json
 EOF
 
 # ── 7b. git-guard.sh ──────────────────────────────────────────────────────────
@@ -877,17 +870,17 @@ cat > "${CONTAINER_DIR}/start-docker.sh" <<'EOF'
 # /usr/local/bin/cdev-start from a host-owned build context.
 # 1. Ensures a bypass Claude settings.json exists (host ~/.claude is NOT mounted).
 # 2. Trusts the broker's mitmproxy CA (when the broker is configured).
-# 3. Hardens .git — re-mounts hooks/config (and submodule gitdirs) read-only.
-# 4. Starts the inner Docker daemon (Sysbox makes this safe — no --privileged).
+# 3. Hardens .git: re-mounts hooks/config (and submodule gitdirs) read-only.
+# 4. Starts the inner Docker daemon (Sysbox makes this safe; no --privileged).
 set -euo pipefail
 
 # ── Claude config ────────────────────────────────────────────────────────────
 # The container keeps its OWN persistent Claude login in the read-write store
 # mounted at /root/.claude (shared across projects). CLAUDE_CONFIG_DIR=/root/.claude
-# (set in the Dockerfile) relocates .claude.json — which holds the OAuth session,
-# not just .credentials.json — into that same mount, so logging in once in any
+# (set in the Dockerfile) relocates .claude.json (which holds the OAuth session,
+# not just .credentials.json) into that same mount, so logging in once in any
 # container makes every other container already logged in. The host's ~/.claude is
-# NOT mounted into the container at all — host credentials (.credentials.json,
+# NOT mounted into the container at all. Host credentials (.credentials.json,
 # .claude.json) and past-session transcripts (projects/, history, todos/) never
 # enter the container, so a rogue agent cannot read or exfiltrate them and there
 # is no in-container mask for it to lift. run.sh copies an allowlist of non-auth
@@ -902,7 +895,7 @@ fi
 if [[ -f /root/.claude/.credentials.json ]]; then
   echo "[devcontainer] Claude config ready (container keeps its own login)."
 else
-  echo "[devcontainer] No container login yet — log in once with: claude"
+  echo "[devcontainer] No container login yet. Log in once with: claude"
 fi
 
 # ── Trust the broker's mitmproxy CA (HTTPS credential injection) ──────────────
@@ -920,16 +913,16 @@ if [[ -f /usr/local/share/cdev-ca/mitmproxy-ca-cert.pem ]]; then
 fi
 
 # ── Protect the host-shared .git directory (layers B + C) ─────────────────────
-# The workspace — including .git — is bind-mounted read-write from the host, and
+# The workspace, including .git, is bind-mounted read-write from the host, and
 # several git knobs make the HOST execute code on a plain commit/status/diff:
 #   - .git/hooks/*                      (pre-commit, post-checkout, …)
 #   - .git/config: core.fsmonitor, filter.*.clean/smudge, core.sshCommand,
 #                  diff.*.command, core.hooksPath
 # Re-mount both read-only so nothing in the container can plant a payload that
 # fires later on the host. Guardrail, not a hard wall: container root holds
-# CAP_SYS_ADMIN and could umount these — but that stops the non-malicious agent,
+# CAP_SYS_ADMIN and could umount these. It still stops the non-malicious agent,
 # generic prompt injection, and dependency postinstall scripts, and any bypass
-# (a umount on a workspace path) stands out glaringly in the session log.
+# (a umount on a workspace path) shows in the session log.
 # Cost: inside the container, `git config`, `git remote add` and submodule
 # registration fail (commit/branch/diff/stash still work; identity comes via
 # GIT_AUTHOR_*/GIT_COMMITTER_* env vars).
@@ -982,7 +975,7 @@ if [[ -n "$gitdir" && -d "$gitdir" ]]; then
   [[ "$gitdir" != "$common" ]] && mask_gitdir "$gitdir"
   mask_modules "$common"
 elif [[ -e "${PWD}/.git" ]]; then
-  echo "[devcontainer] could not resolve .git dir — skipping git hardening."
+  echo "[devcontainer] could not resolve .git dir. Skipping git hardening."
 fi
 
 # ── Start inner Docker daemon ─────────────────────────────────────────────────
@@ -1022,13 +1015,13 @@ ensure_ignored() {
 if [[ -f "$GITIGNORE" ]]; then
   ensure_ignored '.env' '^\.env$'
 else
-  warn "No .gitignore in ${PROJECT_DIR} — make sure .env is not committed."
+  warn "No .gitignore in ${PROJECT_DIR}. Make sure .env is not committed."
 fi
 
 # ── 8c. Keep container-created files editable on the host ────────────────────
 # Sysbox mounts the workspace as an idmapped bind whose map is the identity
 # across the container userns (on-disk uid N ↔ container uid N), so the session
-# — which runs as container root, see remoteUser above — creates files owned by
+# (which runs as container root, see remoteUser above) creates files owned by
 # real host root. A default POSIX ACL granting the invoking user rwX makes every
 # such file writable on the host anyway, and is inherited by container-created
 # subdirectories, so it keeps applying as the tree grows. A default ACL also
@@ -1036,10 +1029,10 @@ fi
 # change. The -m pass covers files that already exist.
 _acl_user=$(id -un)
 if setfacl -R -m "u:${_acl_user}:rwX" -d -m "u:${_acl_user}:rwX" "$PROJECT_DIR" 2>/dev/null; then
-  info "Default ACL set — files the container creates stay editable by ${_acl_user}."
+  info "Default ACL set. Files the container creates stay editable by ${_acl_user}."
 else
   warn "Could not set ACLs on ${PROJECT_DIR} (no setfacl, or the filesystem lacks"
-  warn "  ACL support) — files created inside the container will be owned by root"
+  warn "  ACL support). Files created inside the container will be owned by root"
   warn "  on the host and need 'sudo chown' before you can edit them."
 fi
 
@@ -1051,10 +1044,10 @@ info "  devcontainer.json · Dockerfile · start-docker.sh · git-guard.sh"
 info "  The agent-writable workspace never defines the container, so a rogue"
 info "  .devcontainer/ in the project is ignored by 'cdev'."
 echo ""
-info "Named volume: ${VOLUME_NAME} (inner Docker image cache — survives rebuilds)."
+info "Named volume: ${VOLUME_NAME} (inner Docker image cache, survives rebuilds)."
 echo ""
 info "To open a Claude session:"
 info "  ${SCRIPT_DIR}/run.sh --project-dir ${PROJECT_DIR}"
 echo ""
-info "Auth: first 'cdev' opens Claude in the container — log in once there; it is"
+info "Auth: first 'cdev' opens Claude in the container. Log in once there; it is"
 info "  shared across projects. The host's own Claude login is never used."

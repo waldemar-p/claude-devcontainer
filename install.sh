@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh — bootstrap claude-devcontainer onto a new machine.
+# install.sh: bootstrap claude-devcontainer onto a new machine.
 # Clones (or updates) the repo and wires the shell aliases into your RC file.
 #
 # One-liner:
@@ -22,7 +22,6 @@ err()     { printf '\e[0;31m[  err ]\e[0m %s\n' "$*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] && err "Run as a regular user, not root."
 command -v git  >/dev/null 2>&1 || err "git is not installed. Install it first."
-command -v curl >/dev/null 2>&1 || err "curl is not installed. Install it first."
 
 # ── Clone or update ───────────────────────────────────────────────────────────
 
@@ -42,7 +41,7 @@ if [[ -d "${INSTALL_DIR}/.git" ]]; then
     [[ -n "$dirty" ]] && git -C "$INSTALL_DIR" status --short --untracked-files=no
     [[ -n "$ahead" ]] && info "  + $(echo "$ahead" | grep -c .) local commit(s) not on origin/${branch}"
     read -rp "[install] Overwrite them and reset to origin/${branch}? [y/N] " ans || ans=""
-    [[ "${ans,,}" == y* ]] || err "Aborted — nothing changed. Stash or push your changes, then re-run."
+    [[ "${ans,,}" == y* ]] || err "Aborted. Nothing changed. Stash or push your changes, then re-run."
   fi
 
   git -C "$INSTALL_DIR" reset --quiet --hard "origin/${branch}"
@@ -106,7 +105,7 @@ fi
 
 # ── Container network MTU ─────────────────────────────────────────────────────
 # Some connections (PPPoE DSL, some VPNs) have a real path MTU below Ethernet's
-# 1500, which Docker's default bridge doesn't know about — TCP then hangs on
+# 1500, which Docker's default bridge doesn't know about. TCP then hangs on
 # anything past a few small packets instead of failing fast. A DF-flagged ping
 # makes the kernel report the real MTU on failure; save it (1500 = no clamping
 # needed) so setup.sh can give the container its own network pinned to it.
@@ -115,7 +114,7 @@ if [[ -f "$MTU_CONF" ]]; then
   success "Container network MTU already set: $(cat "$MTU_CONF") ($MTU_CONF)"
 elif command -v ping >/dev/null 2>&1; then
   DETECTED_MTU=1500
-  _probe=$(ping -M do -s 1472 -c 1 -W 2 1.1.1.1 2>&1) || true
+  _probe=$(ping -M 'do' -s 1472 -c 1 -W 2 1.1.1.1 2>&1) || true
   [[ "$_probe" =~ mtu=([0-9]+) ]] && DETECTED_MTU="${BASH_REMATCH[1]}"
   mkdir -p "$(dirname "$MTU_CONF")"
   printf '%s\n' "$DETECTED_MTU" > "$MTU_CONF"
