@@ -99,9 +99,9 @@ other one (concurrent or sequential, same or different project) already logged i
 store's own OAuth grant, never the host's (whose `~/.claude` root is never mounted). Baked
 into the image at build time: recreate the container (`cdev-rebuild`) to pick up a change here.
 
-## Shared Claude methods (skills/commands/agents/hooks/output-styles)
+## Shared Claude methods (skills/commands/agents/rules/workflows/output-styles)
 
-`setup.sh` mounts these five host `~/.claude/<dir>` subdirectories **read-only** into the
+`setup.sh` mounts these six host `~/.claude/<dir>` subdirectories **read-only** into the
 container's `/root/.claude/<dir>`, one at a time, only if present (`CLAUDE_METHOD_DIRS` in
 setup.sh). This is the one named exception to "host `~/.claude` never enters the container".
 It is scoped to these dirs alone, never the `~/.claude` root, so auth/session files stay
@@ -166,8 +166,8 @@ image-build phase when no container exists yet.
   from Sysbox, launching the container from a host-only definition (`--override-config`, so an
   in-workspace `.devcontainer/` is ignored), a runtime check that the container actually runs
   under `sysbox-runc`, the host `~/.claude` **root** staying on the host (only a non-auth
-  preferences allowlist is copied into the container's store, plus read-only mounts of five
-  named method dirs; see "Shared Claude methods" above), the read-only `.git` masks, and no
+  preferences allowlist is copied into the container's store, plus read-only mounts of six
+  named method dirs and the config repos; see "Shared Claude methods" above), the read-only `.git` masks, and no
   push credentials ever entering the container.
 - **`.env` secrets** are injected per session over **stdin** (never as argv, never on disk in
   the container) and the `.env` path is masked. Anything injected as a plain env var **is

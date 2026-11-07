@@ -421,7 +421,7 @@ check_updates() {
 # /root/.claude). The host's ~/.claude is never mounted into the container, so
 # host credentials and past-session transcripts can't be read or exfiltrated.
 # Instead we copy ONLY an allowlist of non-auth preference files into the store:
-#   - settings.json (sandbox stripped, bypassPermissions forced), and
+#   - settings.json (sandbox and claude-sync plugins stripped, bypassPermissions forced), and
 #   - CLAUDE.md.
 # Never .credentials.json, .claude.json, projects/, history, todos/, etc.
 HOST_CLAUDE="${HOME}/.claude"
@@ -439,6 +439,10 @@ sync_claude_prefs() {
       const [src, dst] = process.argv.slice(1);
       const m = JSON.parse(fs.readFileSync(src, "utf8"));
       delete m.sandbox;
+      // claude-sync (host config sync + Bash guard installer) stays on the host.
+      for (const k of Object.keys(m.enabledPlugins || {}))
+        if (k.endsWith("@claude-sync")) delete m.enabledPlugins[k];
+      if (m.extraKnownMarketplaces) delete m.extraKnownMarketplaces["claude-sync"];
       m.permissions = m.permissions || {};
       m.permissions.defaultMode = "bypassPermissions";
       fs.writeFileSync(dst + ".tmp", JSON.stringify(m, null, 2) + "\n");

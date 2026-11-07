@@ -30,6 +30,7 @@ trap 'rm -rf "$TMP"' EXIT
 export XDG_CONFIG_HOME="$TMP/xdg"
 # Same, for setup.sh's host-methods lookup (real ~/.claude/skills must not leak in).
 export HOST_CLAUDE="$TMP/no-such-host-claude"
+export CDEV_CLAUDE_CONFIG_DIRS="$TMP/no-such-claude-config"
 
 # ── 1. Syntax and lint ────────────────────────────────────────────────────────
 section "Syntax & lint"
@@ -110,9 +111,9 @@ check "start-docker.sh trusts broker CA when present" \
 # ── 2a. Host methods (skills/commands/…) mounted read-only, if present ────────
 section "host-authored methods (read-only mounts)"
 
-METHOD_DIRS=(commands agents skills hooks output-styles)
+METHOD_DIRS=(commands agents skills rules workflows output-styles)
 METHC="$TMP/host-claude-methods"
-mkdir -p "$METHC"
+mkdir -p "$METHC/hooks"
 for d in "${METHOD_DIRS[@]}"; do mkdir -p "$METHC/$d"; done
 echo x > "$METHC/skills/example.md"
 HOST_CLAUDE="$METHC" ./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
@@ -121,6 +122,7 @@ for d in "${METHOD_DIRS[@]}"; do
   check "present dir ($d) mounted read-only" \
     grep -qF "source=$METHC/$d,target=/root/.claude/$d,type=bind,readonly=true" "$DC/devcontainer.json"
 done
+checkf "hooks/ (host Bash guard) never mounted" grep -q 'target=/root/.claude/hooks' "$DC/devcontainer.json"
 check "devcontainer.json still valid JSON" node -e \
   'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$DC/devcontainer.json"
 
@@ -160,6 +162,30 @@ checkf "status line outside \$HOME not mounted" grep -q '/usr/bin/env' "$DC/devc
 check "devcontainer.json still valid JSON after status-line pass" node -e \
   'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$DC/devcontainer.json"
 rm -f "$METHC/settings.json"
+
+# ── 2b-i. Config repos (CDEV_CLAUDE_CONFIG_DIRS) mounted read-only ───────────
+section "config repos (read-only mounts)"
+
+CFG_A="$FAKEHOME/Projects/claude-config"; CFG_B="$TMP/outside-config"
+mkdir -p "$CFG_A" "$CFG_B"
+HOME="$FAKEHOME" CDEV_CLAUDE_CONFIG_DIRS="$CFG_A:$CFG_B:$TMP/missing-config" \
+  ./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+check "config repo mounted at its host path" \
+  grep -qF "source=$CFG_A,target=$CFG_A,type=bind,readonly=true" "$DC/devcontainer.json"
+check "config repo under \$HOME also mounted at /root/<path> (for @~/ imports)" \
+  grep -qF "source=$CFG_A,target=/root/Projects/claude-config,type=bind,readonly=true" "$DC/devcontainer.json"
+check "second config repo mounted at its host path" \
+  grep -qF "source=$CFG_B,target=$CFG_B,type=bind,readonly=true" "$DC/devcontainer.json"
+checkf "config repo outside \$HOME gets no /root mount" \
+  grep -qF "source=$CFG_B,target=/root/" "$DC/devcontainer.json"
+checkf "missing config repo not mounted" grep -qF "$TMP/missing-config" "$DC/devcontainer.json"
+check "devcontainer.json still valid JSON after config-repo pass" node -e \
+  'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$DC/devcontainer.json"
+
+HOME="$FAKEHOME" CDEV_CLAUDE_CONFIG_DIRS="" \
+  ./setup.sh --files-only --force --node-version 22 --project-dir "$PROJ" >/dev/null 2>&1
+checkf "empty CDEV_CLAUDE_CONFIG_DIRS mounts no config repo" \
+  grep -qF "source=$CFG_A" "$DC/devcontainer.json"
 
 # ── 2c. Container DNS pinning ────────────────────────────────────────────────
 # A saved dns.conf is baked into runArgs as --dns; IPv6/link-local/loopback are
@@ -411,7 +437,7 @@ echo '{"token":"HOST"}'     > "$HOSTC/.credentials.json"
 echo '{"oauthAccount":"h"}' > "$HOSTC/.claude.json"
 echo 'host memo'            > "$HOSTC/CLAUDE.md"
 cat > "$HOSTC/settings.json" <<'JSON'
-{"model":"opus","sandbox":{"enabled":true},"permissions":{"defaultMode":"plan","allow":["Bash(ls:*)"]},"enabledPlugins":{"ponytail@ponytail":true}}
+{"model":"opus","sandbox":{"enabled":true},"permissions":{"defaultMode":"plan","allow":["Bash(ls:*)"]},"enabledPlugins":{"ponytail@ponytail":true,"core@claude-sync":true},"extraKnownMarketplaces":{"claude-sync":{"source":{"source":"directory","path":"/x"}},"wallek":{"source":{"source":"directory","path":"/y"}}}}
 JSON
 # The container's OWN persistent login lives in the store; sync must not touch it.
 echo '{"token":"CONTAINER"}' > "$STORE/.credentials.json"
@@ -431,6 +457,9 @@ check "settings merged: sandbox stripped, bypass forced, prefs kept" node -e '
   assert(Array.isArray(s.permissions.allow) && s.permissions.allow[0] === "Bash(ls:*)",
     "permission allowlist lost");
   assert(s.enabledPlugins["ponytail@ponytail"] === true, "enabledPlugins lost (plugins would vanish from every container)");
+  assert(!("core@claude-sync" in s.enabledPlugins), "claude-sync plugin not stripped");
+  assert(!("claude-sync" in s.extraKnownMarketplaces), "claude-sync marketplace not stripped");
+  assert("wallek" in s.extraKnownMarketplaces, "other marketplace lost");
 ' "$STORE/settings.json"
 
 # No host settings.json: minimal bypass settings are written

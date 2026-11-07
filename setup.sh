@@ -319,14 +319,15 @@ PLAYWRIGHT_CACHE_STORE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/pl
 mkdir -p "${PLAYWRIGHT_CACHE_STORE}"
 
 # ── 3e. Host-authored methods, mounted read-only (see README "Session isolation")
-# Named exception to "host ~/.claude never enters the container": these five
+# Named exception to "host ~/.claude never enters the container": these six
 # dirs only, one at a time, read-only, never the ~/.claude root, so auth/
 # session files are never reachable this way. Skipped if absent, so a host
 # without them gets no mount (and no dir created on the host).
 # plugins/ excluded: already shared via CLAUDE_HOME_STORE + settings.json, and
 # Claude writes into plugins/cache + plugins/data at runtime (read-only would break it).
+# hooks/ excluded: it holds the host's Bash guard, which stays out of the container.
 HOST_CLAUDE="${HOST_CLAUDE:-$HOME/.claude}"
-CLAUDE_METHOD_DIRS=(commands agents skills hooks output-styles)
+CLAUDE_METHOD_DIRS=(commands agents skills rules workflows output-styles)
 METHOD_MOUNTS_JSON=""
 for _d in "${CLAUDE_METHOD_DIRS[@]}"; do
   [[ -d "${HOST_CLAUDE}/${_d}" ]] || continue
@@ -344,6 +345,21 @@ if [[ -d "${HOST_AGENTS_SKILLS}" ]]; then
   METHOD_MOUNTS_JSON+=$(printf ',\n    "source=%s,target=/root/.agents/skills,type=bind,readonly=true"' \
     "${HOST_AGENTS_SKILLS}")
 fi
+
+# Config repos (e.g. claude-config) that ~/.claude links into by absolute path
+# (skills, rules, workflows, mods in CLAUDE_CODE_PLUGIN_DIRS) and that
+# ~/.claude/CLAUDE.md imports as @~/…, colon-separated in CDEV_CLAUDE_CONFIG_DIRS.
+# Each is mounted read-only at its host path, and at /root/<path under $HOME> so
+# the @~/… imports resolve too. Read-only, because the host runs their code.
+IFS=: read -r -a CLAUDE_CONFIG_DIRS <<< "${CDEV_CLAUDE_CONFIG_DIRS-$HOME/Projects/claude-config}"
+for _c in "${CLAUDE_CONFIG_DIRS[@]}"; do
+  [[ -n "$_c" && -d "$_c" ]] || continue
+  METHOD_MOUNTS_JSON+=$(printf ',\n    "source=%s,target=%s,type=bind,readonly=true"' "$_c" "$_c")
+  if [[ "$_c" == "$HOME"/* && "$HOME" != /root ]]; then
+    METHOD_MOUNTS_JSON+=$(printf ',\n    "source=%s,target=/root/%s,type=bind,readonly=true"' \
+      "$_c" "${_c#"$HOME"/}")
+  fi
+done
 
 # keybindings.json is a single file, not one of CLAUDE_METHOD_DIRS above. Mount
 # it the same read-only way so host keybinding customizations apply in the
