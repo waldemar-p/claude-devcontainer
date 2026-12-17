@@ -9,8 +9,10 @@ In a container shell (`cdev-shell`): which setting turns on auto mode there (`pe
 Kind: human
 Depends on: none
 
-- [ ] the setting value and the headless behaviour are written into this step
-- [ ] what the Workflow tool needs headless (setting, flag) is written into this step
+Found (Claude Code 2.1.351, with S-3's mounts): `--permission-mode auto` and `permissions.defaultMode: "auto"` (via `--settings`) are both accepted. `claude -p` in auto mode ran a plain command without asking; a `git push` refused by the container's git guard came back as text with exit 0, no hang. A refusal by auto mode's own check was not provoked, so whether one also ends without a hang is still open. The Workflow tool and `plan-run:planner|reader|writer` are available headless; they need `enableWorkflows: true` in settings, which the merged host settings already carry. The merged settings also carry `extraKnownMarketplaces` with host paths outside the config repo (`claude-sync`), which are not mounted.
+
+- [x] the setting value and the headless behaviour are written into this step
+- [x] what the Workflow tool needs headless (setting, flag) is written into this step
 
 ### S-2 Auto mode instead of bypassPermissions
 
@@ -20,6 +22,7 @@ Depends on: S-1
 
 - [ ] test.sh: the generated and the merged settings hold auto mode and no `bypassPermissions`
 - [ ] no doc names bypassPermissions as the container's mode
+- [ ] by hand in the container: a call that auto mode's check refuses (e.g. `rm -rf` of the workspace's `.git` in a throwaway repo) ends `claude -p` with text, not a hang
 
 ### S-3 Mount the config repo and workflows read-only
 
