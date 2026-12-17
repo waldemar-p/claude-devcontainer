@@ -954,6 +954,119 @@ check "notify-send gets the exit code" bash -c \
 check "without notify-send the run ends the same" bash -c \
   'source "$1"; PATH=/nonexistent; headless_notify 3 /x.log' _ "$HFNS"
 
+# The kill script runs in the container; here it runs on the host against a process with a stamp of its own.
+KILL_RUN="test-$$-$RANDOM"
+CDEV_RUN="$KILL_RUN" sleep 300 & KILL_PID=$!
+CDEV_RUN="$KILL_RUN-other" sleep 300 & KEEP_PID=$!
+bash -c 'source "$1"; bash -c "$HEADLESS_KILL" _ "$2"' _ "$HFNS" "$KILL_RUN"
+checkf "ending a run ends its processes" kill -0 "$KILL_PID"
+check "ending a run leaves other processes alone" kill "$KEEP_PID"
+wait "$KILL_PID" "$KEEP_PID" 2>/dev/null
+
+# Whole runs against a fake Docker, whose state is files in $FD: "running" (the container is up),
+# "top" (its processes), "slow" (Claude does not end by itself), "calls" (every docker call).
+FD="$TMP/fake"; FDBIN="$FD/bin"; mkdir -p "$FDBIN" "$FD/cache/claude-devcontainer"
+export FD
+date +%s > "$FD/cache/claude-devcontainer/last-check"
+HP=$(realpath "$HP")
+HPKEY="hproj-$(printf '%s' "$HP" | md5sum | cut -c1-8)"
+HPSTORE="$XDG_CONFIG_HOME/claude-devcontainer/$HPKEY"
+echo "$HP" > "$FD/dir"; echo "$HPKEY" > "$FD/key"
+cat > "$FDBIN/docker" <<'SH'
+#!/usr/bin/env bash
+echo "$*" >> "$FD/calls"
+dir=$(cat "$FD/dir")
+case "$*" in
+  info*) echo "Runtimes: sysbox-runc" ;;
+  "ps -q --filter label=devcontainer.local_folder=$dir") if [[ -e "$FD/running" ]]; then echo cid1; fi ;;
+  "ps -aq --filter label=devcontainer.local_folder=$dir") echo cid1 ;;
+  "ps -a --size"*) echo "cid1 12MB (virtual 3GB) some_name" ;;
+  "ps -a --filter label=devcontainer.local_folder --format"*) echo "$dir"; echo /elsewhere/vscode-project ;;
+  "top "*) cat "$FD/top" ;;
+  "inspect -f {{.Image}}"* | "images "*) echo sha256:img1 ;;
+  "inspect -f {{.HostConfig.Runtime}}"*) echo sysbox-runc ;;
+  "image inspect -f {{.Size}}"*) echo 2500000000 ;;
+  "image inspect"*) echo vsc-hproj:latest ;;
+  "volume inspect"*) ;;
+  *" inspect "*) exit 1 ;;
+  "system df"*) echo "$(cat "$FD/key")-docker-data 5GB" ;;
+  stop*) rm "$FD/running" ;;
+esac
+SH
+cat > "$FDBIN/devcontainer" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  up*) touch "$FD/running"; echo '{"outcome":"success"}' ;;
+  *"claude -p"*) if [[ -e "$FD/slow" ]]; then sleep 300; fi; exit 7 ;;
+  exec*) cat >/dev/null ;;
+esac
+SH
+printf '#!/bin/sh\nexit 0\n' > "$FDBIN/systemctl"
+cp "$NOTIFYBIN/notify-send" "$FDBIN/notify-send"
+chmod +x "$FDBIN"/*
+./setup.sh --files-only --node-version 22 --project-dir "$HP" >/dev/null 2>&1
+cp "$TMP/args.json" "$HP/args.json"
+NO_CLAUDE=$'PID COMMAND\n1 bash /root/.claude/x.sh\n2 dockerd'
+
+# headless <expected exit code> <timeout>: one run; its log is then in $HLOG.
+headless() {
+  local rc=0
+  rm -rf "$HP/.claude/run" "$TMP/notified"; : > "$FD/calls"
+  PATH="$FDBIN:$PATH" XDG_CACHE_HOME="$FD/cache" timeout "$2" ./run.sh --project-dir "$HP" --headless "$HP/args.json" >/dev/null 2>&1 || rc=$?
+  HLOG=$(echo "$HP"/.claude/run/headless-*.log)
+  [[ $rc -eq $1 ]]
+}
+echo "$NO_CLAUDE" > "$FD/top"; rm -f "$FD/running"
+check "headless run ends with Claude's exit code" headless 7 60
+check "a container the run started is stopped" test ! -e "$FD/running"
+check "the log says the container was stopped" grep -q 'Container: stopped' "$HLOG"
+check "the session carries the run's stamp, which the end looks for" bash -c \
+  'grep -q "^exec cid1 bash -c .*" "$1" && grep -q "CDEV_RUN=\${_stamp}" run.sh' _ "$FD/calls"
+touch "$FD/running"
+headless 7 60
+check "a container that ran before keeps running" test -e "$FD/running"
+check "the log says it runs as before" grep -q 'Container: still running, as before' "$HLOG"
+rm "$FD/running"; printf 'PID COMMAND\n9 claude\n' > "$FD/top"
+headless 7 60
+check "a container with another Claude session keeps running" test -e "$FD/running"
+echo "$NO_CLAUDE" > "$FD/top"; rm "$FD/running"; touch "$FD/slow"
+check "a timeout ends the run" headless 124 5
+check "a timeout ends Claude in the container and stops it" bash -c \
+  'grep -q "^exec cid1 bash -c" "$1/calls" && [[ ! -e "$1/running" ]]' _ "$FD"
+check "a timeout notifies with a failure" grep -q 'exit 143' "$TMP/notified"
+rm "$FD/slow"
+
+# ── run.sh --purge ───────────────────────────────────────────────────────────
+section "run.sh --purge"
+
+# purge <args...>: the output goes to $FD/out.
+purge() { : > "$FD/calls"; PATH="$FDBIN:$PATH" ./run.sh --purge "$@" >"$FD/out" 2>&1 </dev/null; }
+called() { grep -qxF "$1" "$FD/calls"; }
+deleted() { grep -qE '^(rm|volume rm|image rm|network rm) ' "$FD/calls"; }
+
+check "without a terminal purge only lists" purge --project-dir "$HP"
+check "the list names container, volume and image with sizes" bash -c \
+  'grep -qE "container +12MB +some_name" "$1" && grep -qE "volume +5GB +.*-docker-data" "$1" && grep -qE "image +2\.5GB +vsc-hproj" "$1"' _ "$FD/out"
+checkf "listing deletes nothing" deleted
+check "purge --force runs" purge --project-dir "$HP" --force
+check "purge deletes the container" called "rm -f cid1"
+check "purge deletes the volume" called "volume rm ${HPKEY}-docker-data"
+check "purge deletes the image once" test "$(grep -cxF 'image rm sha256:img1' "$FD/calls")" = 1
+check "purge keeps the backups and the definition" test -d "$HPSTORE/backups" -a -f "$HPSTORE/container/devcontainer.json"
+touch "$FD/running"; printf 'PID COMMAND\n9 claude --resume\n' > "$FD/top"
+purge --project-dir "$HP" --force
+checkf "purge skips a project with an open Claude session" deleted
+check "purge says why it skipped" grep -q 'a Claude session is open' "$FD/out"
+rm "$FD/running"; echo "$NO_CLAUDE" > "$FD/top"
+purge --all
+check "--all finds a project by its store" grep -qF "$HP:" "$FD/out"
+checkf "--all leaves other tools' devcontainers alone" grep -q vscode-project "$FD/out"
+check "--backups runs" purge --project-dir "$HP" --backups --force
+check "--backups deletes the bundles and keeps the definition" test ! -e "$HPSTORE/backups" -a -f "$HPSTORE/container/devcontainer.json"
+checkf "purge refuses a mix with --headless" purge --force --project-dir "$HP" --headless "$HP/args.json"
+checkf "the refused mix calls no docker" test -s "$FD/calls"
+checkf "--all needs --purge" ./run.sh --all
+
 # ── Summary ───────────────────────────────────────────────────────────────────
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

@@ -53,6 +53,12 @@ cdev-stop-all() {
   fi
 }
 
+# Delete the project's container, inner Docker volume and image, after showing them and asking
+cdev-purge()     { "$_CDEV_DIR/run.sh" --purge "$@"; }
+
+# The same for every project
+cdev-purge-all() { "$_CDEV_DIR/run.sh" --purge --all "$@"; }
+
 # Show this command list
 cdev-help() {
   cat <<'HELP'
@@ -63,6 +69,8 @@ claude-devcontainer commands:
   cdev-rebuild   rebuild the container image, then open Claude
   cdev-stop      stop the current project's container
   cdev-stop-all  stop every running devcontainer
+  cdev-purge     list, then delete this project's container, volume and image
+  cdev-purge-all the same for every project
   cdev-logout    log every devcontainer out of Claude (clears the shared login)
   cdev-status    list running devcontainers
   cdev-broker    run the secret wizard over this project's .env

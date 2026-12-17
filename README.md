@@ -158,6 +158,8 @@ container, or run `cdev-rebuild --regen-config` to do both in one step. Re-speci
 | `cdev-rebuild` | Update Claude Code, rebuild the container image, then open Claude |
 | `cdev-stop` | Stop the current project's container |
 | `cdev-stop-all` | Stop every running devcontainer |
+| `cdev-purge` | List the current project's container, volume and image, ask, then delete them: see [Purging](#purging) |
+| `cdev-purge-all` | The same for every project |
 | `cdev-logout` | Log every devcontainer out of Claude (clears the shared login) |
 | `cdev-status` | List running devcontainers and their projects |
 | `cdev-broker` | Run the secret wizard over this project's `.env` |
@@ -177,10 +179,22 @@ All commands accept the flags of the underlying scripts.
 | `--broker-import` | Run the secret wizard over this project's `.env` |
 | `--broker-restore` | Restore this project's secret store from its host backup |
 | `--regen-config` | Rewrite the container definition (`setup.sh --force --files-only`) before starting/rebuilding |
-| `--force` | Skip confirmation prompts (e.g. `--broker-restore`) |
+| `--purge` | Delete the project's container, sidecars, networks, volume and image: see [Purging](#purging) |
+| `--all` | With `--purge`: every project that has a container definition |
+| `--backups` | With `--purge`: also the git bundles of the unattended plan runs |
+| `--force` | Skip confirmation prompts (`--broker-restore`, `--purge`) |
 | `--no-broker-prompt` | Don't auto-launch the secret wizard for unhandled `.env` vars |
 | `--headless FILE` | Run the `plan-run` workflow unattended with the args in `FILE` (a JSON file inside the project, as `/plan-run` writes it): see [Unattended plan runs](#unattended-plan-runs) |
 | `--help` | Show usage |
+
+### Purging
+
+`cdev-purge` frees the space of a project you won't need soon. It lists what it would delete with the sizes, then asks. Without a terminal it only lists; `--force` deletes without asking.
+
+- **Deleted**: the container, also a stopped one, the broker's sidecars, the project's networks, the image, and the inner Docker volume with the images, containers and **databases** in it.
+- **Kept**: the project folder, the container definition, the secrets, the Claude login, and the npm and Playwright caches all projects share. The git bundles of unattended plan runs go only with `--backups`.
+
+The next `cdev` works without a new setup, but builds the image again. A project with an open Claude session is skipped; end the session or run `cdev-stop` first.
 
 ### install.sh flags
 
@@ -211,7 +225,8 @@ All commands accept the flags of the underlying scripts.
 1. Before the container starts, every repo the args name (`repo`, `planRoot`) is bundled with all its refs into `~/.config/claude-devcontainer/<project>-<hash>/backups/<date>-<repo>.bundle`: the agent can delete `.git` objects in the shared working tree. A failed backup starts nothing. Restore with `git clone <bundle>` or `git fetch <bundle> 'refs/*:refs/*'`.
 2. The args are copied to `<args>.container.json` with the host paths swapped for the container's: the project folder for `/workspaces/<name>`, `~/.claude` for `/root/.claude`, the scratch folder for `/tmp/plan-run-scratch`.
 3. `claude -p` starts the workflow and ends with its result. Everything goes to `.claude/run/headless-<date>.log` in the project.
-4. `run.sh` ends with Claude's exit code and, when the host has `notify-send`, shows a notification, also after an early failure.
+4. At the end, also after a timeout, `run.sh` ends what the run left running and stops the container, unless it ran before the run or another Claude session is open in it. The log's `Container:` line says which. Image and volume stay, so the next start is quick; `cdev-purge` deletes them.
+5. `run.sh` ends with Claude's exit code and, when the host has `notify-send`, shows a notification, also after an early failure.
 
 ## What setup.sh changes in your project
 
@@ -365,7 +380,8 @@ Runs entirely on the host and needs only bash, git and node (shellcheck is used 
 - git-guard: `push` blocked in every form, including `git push --no-verify`, while `commit -m push`, `stash push`, `log --grep push` etc. pass through
 - `.env` parser round-trip (spaces, quotes, `$`, backslashes, empty values, malformed lines)
 - `run.sh` preferences sync (allowlist copied to the host-only store; settings merge strips `sandbox` and claude-sync, forces auto mode, disables bypass mode, keeps host prefs) and container start (auto-mode `settings.json` guaranteed; container's own login and memory dirs preserved)
-- `run.sh --headless`: the args path rewrite (whole paths only; repo or planRoot outside the project refused), the backup bundles and their order before the container starts, the session command and order, and the notification with and without `notify-send`
+- `run.sh --headless`: the args path rewrite (whole paths only; repo or planRoot outside the project refused), the backup bundles and their order before the container starts, the session command and order, the notification with and without `notify-send`, and whole runs against a fake Docker: the container stopped or left running, also after a timeout
+- `run.sh --purge` against a fake Docker: listing without a terminal, deleting with `--force`, `--all`, `--backups`, the skipped open session, and the refused mix with other modes
 - host method dirs (`commands`/`agents`/`skills`/`rules`/`workflows`/`output-styles`) and config repos (`CDEV_CLAUDE_CONFIG_DIRS`) mounted read-only only when present; `hooks/` and auth/session paths (`.claude.json`, `.credentials.json`, `projects/`) never mounted this way
 - git hardening: masks `.git/hooks` and `.git/config` read-only, including a linked worktree's common dir and submodule gitdirs; idempotent on restart; `core.hooksPath` disabled in the image
 - broker import: secret classification + recipe matching, manifest generation, host-only `0600` store, in-place `.env` rewrite (placeholders + relay host, real values gone from the tree), unrouted-secret reporting

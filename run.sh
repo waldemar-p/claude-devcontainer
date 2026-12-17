@@ -15,6 +15,7 @@
 #   ./run.sh --rebuild                    # rebuild the image, then open claude
 #   ./run.sh --rebuild --regen-config     # rewrite container definition, then rebuild
 #   ./run.sh --stop                       # stop the running container
+#   ./run.sh --purge                      # list, then delete the project's container, volume and image
 #   ./run.sh --headless <args-file>       # run the plan-run workflow unattended
 #   ./run.sh --help                       # show this message
 set -euo pipefail
@@ -44,6 +45,9 @@ OPEN_REBUILD=false
 OPEN_BROKER_IMPORT=false
 OPEN_BROKER_RESTORE=false
 OPEN_REGEN_CONFIG=false
+PURGE=false
+PURGE_ALL=false
+PURGE_BACKUPS=false
 FORCE=false
 NO_BROKER_PROMPT="${CDEV_NO_BROKER_PROMPT:-false}"
 HEADLESS_ARGS=""
@@ -65,6 +69,9 @@ while [[ $# -gt 0 ]]; do
     --broker-import)   OPEN_BROKER_IMPORT=true;  shift ;;
     --broker-restore)  OPEN_BROKER_RESTORE=true; shift ;;
     --regen-config)    OPEN_REGEN_CONFIG=true;   shift ;;
+    --purge)           PURGE=true;               shift ;;
+    --all)             PURGE_ALL=true;           shift ;;
+    --backups)         PURGE_BACKUPS=true;       shift ;;
     --force)           FORCE=true;               shift ;;
     --no-broker-prompt) NO_BROKER_PROMPT=true;   shift ;;
     --headless)
@@ -88,13 +95,20 @@ Options:
                       --files-only) before starting/rebuilding, e.g. to pick up a
                       setup.sh template change. Re-specify --port/--cpus/--memory if
                       you'd previously customized them; they aren't persisted.
-  --force             Skip confirmation prompts (--broker-restore)
+  --purge             List this project's container, sidecars, networks, inner Docker
+                      volume (images, databases) and image with their sizes, ask,
+                      then delete them. Skips a project with an open Claude session.
+                      Without a terminal it only lists; add --force to delete.
+  --all               With --purge: every project that has a container definition
+  --backups           With --purge: also the git bundles of the --headless runs
+  --force             Skip confirmation prompts (--broker-restore, --purge)
   --no-broker-prompt  Don't auto-launch the secret wizard on unhandled .env vars
   --headless FILE     Run the plan-run workflow unattended with the args in FILE
                       (inside the project): backs up the repos as git bundles in
                       the host-only store, logs to .claude/run/headless-<date>.log,
+                      stops the container at the end if it was not running before,
                       ends with Claude's exit code and notifies via notify-send
-  --help              Show this message
+  --help             Show this message
 
 Prerequisites:
   - Sysbox installed on the host (run setup.sh once per machine)
@@ -108,6 +122,7 @@ Examples:
   ./run.sh --rebuild                     rebuild image then open Claude
   ./run.sh --rebuild --regen-config      rewrite container definition, then rebuild
   ./run.sh --stop                        stop the running container
+  ./run.sh --purge --all                 delete every project's container, volume and image
   ./run.sh --logout                      log every devcontainer out of Claude
   ./run.sh --headless .claude/run/x/args.json   run a plan unattended
 HELP
@@ -127,6 +142,15 @@ success() { printf '\e[0;32m[ok]\e[0m %s\n' "$*"; }
 warn()    { printf '\e[0;33m[warn]\e[0m %s\n' "$*"; }
 err()     { printf '\e[0;31m[err]\e[0m %s\n' "$*" >&2; exit 1; }
 update()  { printf '\e[0;33m[update]\e[0m %s\n' "$*"; }
+
+# Claude may start --headless and --purge outside its sandbox, where a permission rule asks before --purge --force.
+# Refusing every mix keeps the --headless call from purging past that rule.
+if [[ "$PURGE" == true ]]; then
+  [[ -z "$HEADLESS_ARGS" && "$OPEN_SHELL$OPEN_STOP$OPEN_LOGOUT$OPEN_REBUILD$OPEN_BROKER_IMPORT$OPEN_BROKER_RESTORE$OPEN_REGEN_CONFIG" != *true* ]] \
+    || err "--purge goes only with --project-dir, --all, --backups and --force."
+elif [[ "$PURGE_ALL$PURGE_BACKUPS" == *true* ]]; then
+  err "--all and --backups need --purge."
+fi
 
 # ── Headless run helpers (--headless) ─────────────────────────────────────────
 # Copy the plan-run args file with the host paths swapped for the container's:
@@ -183,6 +207,36 @@ headless_notify() {  # <exit-code> <log>
   notify-send "cdev: plan run ended (exit $1)" "$2" || true
 }
 
+# Runs in the container: ends every process that carries the run's CDEV_RUN, so Claude and all it started.
+# `docker exec` leaves its process running when the host side dies, e.g. on a timeout.
+# shellcheck disable=SC2016  # expands inside the container
+HEADLESS_KILL='
+  for sig in TERM KILL; do
+    found=
+    for env in /proc/[0-9]*/environ; do
+      grep -qzxF "CDEV_RUN=$1" "$env" 2>/dev/null || continue
+      pid=${env#/proc/}; kill -s "$sig" "${pid%/environ}" 2>/dev/null && found=1
+    done
+    [ -n "$found" ] || break
+    sleep 2
+  done'
+
+# End what is left of the run, and stop the container unless someone else uses it.
+headless_release() {  # <run id> <container that ran before the run, or empty>
+  local cid; cid=$(agent_cid)
+  [[ -n "$cid" ]] || return 0
+  docker exec "$cid" bash -c "$HEADLESS_KILL" _ "$1" || true
+  if [[ -n "$2" ]]; then
+    info "Container: still running, as before the run."
+  elif session_active "$cid"; then
+    info "Container: still running, another Claude session is open in it."
+  elif docker stop "$cid" >/dev/null; then
+    info "Container: stopped."
+  else
+    warn "Container: could not be stopped, still running."
+  fi
+}
+
 # The command the session runs inside the container: interactive claude, or
 # with --headless the order in $CDEV_ORDER in print mode, streaming JSON.
 session_cmd() {
@@ -211,6 +265,12 @@ broker_store_dir() {
 broker_active() { [[ -f "$(broker_store_dir)/broker.manifest.json" ]]; }
 # ID of this project's running agent container, or empty.
 agent_cid() { docker ps -q --filter "label=devcontainer.local_folder=${PROJECT_DIR}" 2>/dev/null | head -1 || true; }
+# Whether Claude runs in the container. An unreadable process list counts as yes, since the callers stop or delete.
+session_active() {  # <container>
+  local procs
+  procs=$(docker top "$1" -eo pid,args 2>/dev/null) || return 0
+  grep -qE '(^|[/[:space:]])claude([[:space:]]|$)' <<<"$procs"
+}
 # Host-owned container definition written by setup.sh, outside the project tree.
 # Passed to every devcontainer up/exec/build via --override-config so the CLI
 # never reads (and an agent can never weaponise) an in-workspace .devcontainer/.
@@ -601,6 +661,111 @@ command -v docker >/dev/null 2>&1 \
 docker info >/dev/null 2>&1 \
   || err "Docker daemon is not running. Start it first: sudo systemctl start docker"
 
+# ── Purge mode ────────────────────────────────────────────────────────────────
+
+PURGE_STORES="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer"
+
+# What a purge of one project deletes, one "<kind> <id> <size> <name>" per line, in the order it must go.
+# The project dir is empty for a project of --all that has no container left.
+# ponytail: its image is then not found, because the image's name holds only a hash of the dir; --project-dir finds it.
+purge_items() {  # <project>-<hash> <project dir> <volume sizes>
+  local key="$1" dir="$2" id size name ids images=""
+  if [[ -n "$dir" ]]; then
+    ids=$(docker ps -aq --filter "label=devcontainer.local_folder=${dir}")
+    for id in $ids; do
+      docker ps -a --size --filter "id=${id}" --format '{{.ID}} {{.Size}} {{.Names}}' \
+        | sed -E 's/ \(virtual [^)]*\)//; s/^/container /'
+      images+="$(docker inspect -f '{{.Image}}' "$id")"$'\n'
+    done
+    images+=$(docker images -q --no-trunc --filter "reference=vsc-*-$(printf '%s' "$dir" | sha256sum | cut -d' ' -f1)*")
+  fi
+  for name in "cdev-mitm-${key}" "cdev-smtp-${key}"; do
+    if docker container inspect "$name" >/dev/null 2>&1; then echo "container $name - $name"; fi
+  done
+  for name in "cdev-broker-${key}" "cdev-net-${key}"; do
+    if docker network inspect "$name" >/dev/null 2>&1; then echo "network $name - $name"; fi
+  done
+  name="${key}-docker-data"
+  if docker volume inspect "$name" >/dev/null 2>&1; then
+    size=$(awk -v name="$name" '$1 == name { print $2 }' <<<"$3")
+    echo "volume $name ${size:-?} $name"
+  fi
+  while read -r id; do
+    [[ -n "$id" ]] || continue
+    size=$(docker image inspect -f '{{.Size}}' "$id" | numfmt --to=si --suffix=B)
+    name=$(docker image inspect -f '{{join .RepoTags ","}}' "$id")
+    echo "image $id $size ${name:-(untagged)}"
+  done < <(sort -u <<<"$images")
+  name="${PURGE_STORES}/${key}/backups"
+  if [[ "$PURGE_BACKUPS" == true && -d "$name" ]]; then
+    echo "backups $key $(du -sh "$name" | cut -f1) $name"
+  fi
+}
+
+purge_delete() {  # <kind> <id>
+  case "$1" in
+    container) docker rm -f "$2" ;;
+    network)   docker network rm "$2" ;;
+    volume)    docker volume rm "$2" ;;
+    image)     docker image rm "$2" ;;
+    backups)   rm -rf "${PURGE_STORES:?}/${2:?}/backups" ;;
+  esac >/dev/null
+}
+
+if [[ "$PURGE" == true ]]; then
+  # The project dir by "<project>-<hash>", the name of its store and the suffix of all its Docker names.
+  declare -A _dirs=()
+  if [[ "$PURGE_ALL" == true ]]; then
+    for _cfg in "${PURGE_STORES}"/*/container/devcontainer.json; do
+      [[ -f "$_cfg" ]] || continue
+      _cfg=${_cfg%/container/devcontainer.json}
+      _dirs["${_cfg##*/}"]=""
+    done
+    # The label is every devcontainer's, also of other tools: only a project with a store is ours.
+    while IFS= read -r _dir; do
+      _key=$(PROJECT_DIR=$_dir; PROJECT_NAME=${_dir##*/}; basename "$(broker_store_dir)")
+      if [[ -v _dirs["$_key"] ]]; then _dirs["$_key"]=$_dir; fi
+    done < <(docker ps -a --filter label=devcontainer.local_folder --format '{{.Label "devcontainer.local_folder"}}')
+  else
+    _dirs["$(basename "$(broker_store_dir)")"]=$PROJECT_DIR
+  fi
+
+  _volume_sizes=$(docker system df -v --format '{{range .Volumes}}{{.Name}} {{.Size}}{{"\n"}}{{end}}' 2>/dev/null || true)
+  _items=""
+  for _key in "${!_dirs[@]}"; do
+    _dir=${_dirs["$_key"]}
+    _cid=""
+    [[ -z "$_dir" ]] || _cid=$(PROJECT_DIR=$_dir; agent_cid)
+    if [[ -n "$_cid" ]] && session_active "$_cid"; then
+      warn "${_key}: skipped, a Claude session is open in its container. End it first, or stop the container with cdev-stop."
+      continue
+    fi
+    _found=$(purge_items "$_key" "$_dir" "$_volume_sizes")
+    [[ -n "$_found" ]] || continue
+    info "${_dir:-$_key}:"
+    while read -r _kind _id _size _name; do
+      printf '    %-9s %8s  %s\n' "$_kind" "$_size" "$_name"
+    done <<<"$_found"
+    _items+="$_found"$'\n'
+  done
+  [[ -n "$_items" ]] || { info "Nothing to purge."; exit 0; }
+
+  info "The projects, their container definitions, secrets and the Claude login stay. Databases in a volume are lost."
+  if [[ "$FORCE" != true ]]; then
+    [[ -t 0 ]] || { info "Nothing deleted. Add --force to delete the above."; exit 0; }
+    read -rp "Delete all of the above? [y/N] " _ans
+    [[ "${_ans,,}" == "y" ]] || { info "Aborted. Nothing deleted."; exit 0; }
+  fi
+  _failed=0
+  while read -r _kind _id _size _name; do
+    [[ -n "$_kind" ]] || continue
+    purge_delete "$_kind" "$_id" || { warn "Could not delete the ${_kind} ${_name}."; _failed=1; }
+  done <<<"$_items"
+  [[ $_failed -eq 0 ]] || err "Purge incomplete. See the output above."
+  success "Purged."
+  exit 0
+fi
+
 info "Project : ${PROJECT_NAME}  ($PROJECT_DIR)"
 
 # ── 1. Stop mode (does not require devcontainer.json) ─────────────────────────
@@ -728,6 +893,9 @@ if [[ -n "$HEADLESS_ARGS" ]]; then
   info "Headless run, log: ${HEADLESS_LOG}"
   exec >>"$HEADLESS_LOG" 2>&1 </dev/null
   trap '_rc=$?; headless_notify "$_rc" "$HEADLESS_LOG"' EXIT
+  # Without this the exit trap sees status 0 when a timeout ends the run.
+  trap 'exit 143' TERM INT HUP
+  HEADLESS_PRIOR_CID=$(agent_cid)
   HEADLESS_CARGS="${HEADLESS_ARGS%.json}.container.json"
   headless_rewrite_args "$HEADLESS_ARGS" "$HEADLESS_CARGS" "$PROJECT_DIR" \
       "/workspaces/${PROJECT_NAME}" "$HOST_CLAUDE" \
@@ -754,7 +922,7 @@ sync_claude_prefs
 # Tear them down on exit so secrets only live in broker memory during a session.
 broker_up
 if [[ -n "$HEADLESS_ARGS" ]]; then
-  trap '_rc=$?; broker_teardown; headless_notify "$_rc" "$HEADLESS_LOG"' EXIT
+  trap '_rc=$?; broker_teardown; headless_release "$_stamp" "$HEADLESS_PRIOR_CID"; headless_notify "$_rc" "$HEADLESS_LOG"' EXIT
 else
   trap 'broker_teardown' EXIT
 fi
@@ -972,6 +1140,7 @@ else
     info "Starting the plan run inside the container..."
     _rc=0
     devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" \
+      --remote-env "CDEV_RUN=${_stamp}" \
       --remote-env "CDEV_ORDER=$(headless_order "/workspaces/${PROJECT_NAME}${HEADLESS_CARGS#"$PROJECT_DIR"}")" \
       "${BROKER_ENV_ARGS[@]}" "${CDEV_PORT_ARGS[@]}" \
       -- bash -lc "$(session_cmd)" || _rc=$?
