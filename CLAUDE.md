@@ -172,6 +172,9 @@ image-build phase when no container exists yet.
 - **`.env` secrets** are injected per session over **stdin** (never as argv, never on disk in
   the container) and the `.env` path is masked. Anything injected as a plain env var **is
   readable by the agent by design**.
+- **A headless run backs up first.** `run.sh --headless` bundles the repos its args name into
+  the host-only store before the container starts, and starts nothing when that fails: auto
+  mode lets the agent delete `.git` objects in the shared tree when asked to.
 
 ## The secret broker
 

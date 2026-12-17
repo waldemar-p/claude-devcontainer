@@ -15,6 +15,7 @@
 #   ./run.sh --rebuild                    # rebuild the image, then open claude
 #   ./run.sh --rebuild --regen-config     # rewrite container definition, then rebuild
 #   ./run.sh --stop                       # stop the running container
+#   ./run.sh --headless <args-file>       # run the plan-run workflow unattended
 #   ./run.sh --help                       # show this message
 set -euo pipefail
 
@@ -45,6 +46,7 @@ OPEN_BROKER_RESTORE=false
 OPEN_REGEN_CONFIG=false
 FORCE=false
 NO_BROKER_PROMPT="${CDEV_NO_BROKER_PROMPT:-false}"
+HEADLESS_ARGS=""
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 BROKER_DIR="${SCRIPT_DIR}/broker"
@@ -65,6 +67,9 @@ while [[ $# -gt 0 ]]; do
     --regen-config)    OPEN_REGEN_CONFIG=true;   shift ;;
     --force)           FORCE=true;               shift ;;
     --no-broker-prompt) NO_BROKER_PROMPT=true;   shift ;;
+    --headless)
+      [[ $# -gt 1 ]] || { printf 'Error: --headless requires an args file\n' >&2; exit 1; }
+      HEADLESS_ARGS="$2"; NO_BROKER_PROMPT=true; shift 2 ;;
     --help)
       cat <<'HELP'
 Usage: ./run.sh [OPTIONS]
@@ -85,6 +90,10 @@ Options:
                       you'd previously customized them; they aren't persisted.
   --force             Skip confirmation prompts (--broker-restore)
   --no-broker-prompt  Don't auto-launch the secret wizard on unhandled .env vars
+  --headless FILE     Run the plan-run workflow unattended with the args in FILE
+                      (inside the project): backs up the repos as git bundles in
+                      the host-only store, logs to .claude/run/headless-<date>.log,
+                      ends with Claude's exit code and notifies via notify-send
   --help              Show this message
 
 Prerequisites:
@@ -100,6 +109,7 @@ Examples:
   ./run.sh --rebuild --regen-config      rewrite container definition, then rebuild
   ./run.sh --stop                        stop the running container
   ./run.sh --logout                      log every devcontainer out of Claude
+  ./run.sh --headless .claude/run/x/args.json   run a plan unattended
 HELP
       exit 0
       ;;
@@ -117,6 +127,70 @@ success() { printf '\e[0;32m[ok]\e[0m %s\n' "$*"; }
 warn()    { printf '\e[0;33m[warn]\e[0m %s\n' "$*"; }
 err()     { printf '\e[0;31m[err]\e[0m %s\n' "$*" >&2; exit 1; }
 update()  { printf '\e[0;33m[update]\e[0m %s\n' "$*"; }
+
+# ── Headless run helpers (--headless) ─────────────────────────────────────────
+# Copy the plan-run args file with the host paths swapped for the container's:
+# the scratch folder for /tmp/plan-run-scratch, the project folder for
+# /workspaces/<name>, ~/.claude for /root/.claude. Fails unless the file is JSON
+# whose "repo" and "planRoot" lie inside the project, since only it is mounted.
+headless_rewrite_args() {  # <src> <dst> <project-dir> <container-project-dir> <host-claude>
+  # shellcheck disable=SC2016  # JavaScript, not shell
+  node -e '
+    const fs = require("fs");
+    const [src, dst, proj, cproj, hc] = process.argv.slice(1);
+    const a = JSON.parse(fs.readFileSync(src, "utf8"));
+    for (const k of ["repo", "planRoot"]) {
+      const p = a[k];
+      if (typeof p !== "string" || !(p === proj || p.startsWith(proj + "/")))
+        throw new Error(`args.${k} must lie inside ${proj}`);
+    }
+    const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pairs = [[proj, cproj], [hc, "/root/.claude"]];
+    if (a.scratch) pairs.unshift([a.scratch, "/tmp/plan-run-scratch"]);
+    const rules = pairs.map(([from, to]) => [new RegExp(esc(from) + "(?=/|$|[^\\w.-])", "g"), to]);
+    const swap = v => typeof v === "string" ? rules.reduce((s, [re, to]) => s.replace(re, to), v)
+      : Array.isArray(v) ? v.map(swap)
+      : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, swap(x)]))
+      : v;
+    fs.writeFileSync(dst, JSON.stringify(swap(a), null, 2) + "\n");
+  ' "$@"
+}
+
+# Bundle all refs of the repos the args file names (repo, planRoot; each once)
+# into the host-only store before the container starts, since the agent can
+# delete .git objects in the shared working tree.
+headless_backup() {  # <args-file> <backup-dir> <stamp>
+  local dir top bundle seen=$'\n'
+  mkdir -p "$2" || return 1
+  while IFS= read -r dir; do
+    top=$(git -C "$dir" rev-parse --show-toplevel) || return 1
+    [[ "$seen" == *$'\n'"$top"$'\n'* ]] && continue
+    seen+="$top"$'\n'
+    bundle="$2/$3-$(basename "$top").bundle"
+    git -C "$top" bundle create "$bundle" --all || return 1
+    info "Backup: $bundle"
+  done < <(node -e 'const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    console.log(a.repo); console.log(a.planRoot)' "$1")
+}
+
+# The order Claude gets in a headless run.
+headless_order() {  # <container-args-file>
+  printf 'Start the Workflow tool with name "plan-run" and, as its args, the JSON object in %s, read with the Read tool and passed unchanged as an object. Then wait for its completion notification and reply with only its result JSON. Change nothing yourself.' "$1"
+}
+
+headless_notify() {  # <exit-code> <log>
+  command -v notify-send >/dev/null 2>&1 || return 0
+  notify-send "cdev: plan run ended (exit $1)" "$2" || true
+}
+
+# The command the session runs inside the container: interactive claude, or
+# with --headless the order in $CDEV_ORDER in print mode, streaming JSON.
+session_cmd() {
+  local claude='claude'
+  # shellcheck disable=SC2016  # $CDEV_ORDER expands inside the container
+  [[ -z "${HEADLESS_ARGS:-}" ]] || claude='claude -p --output-format stream-json --verbose "$CDEV_ORDER"'
+  printf '%s' "if [ -f /root/.cdev-env ]; then set -a; . /root/.cdev-env; set +a; rm -f /root/.cdev-env; fi; $claude"
+}
 
 # ── Broker helpers ────────────────────────────────────────────────────────────
 # Per-project host store (outside any container mount): holds the real secret
@@ -640,6 +714,28 @@ if [[ "$OPEN_SHELL" == false && "$NO_BROKER_PROMPT" != true \
   fi
 fi
 
+# ── 3b. Headless run: log, container args, backup ─────────────────────────────
+# All later output goes to the log in the project. The repos are bundled before
+# the container starts; a failed backup starts nothing. The exit trap notifies
+# on every end, early failures included.
+if [[ -n "$HEADLESS_ARGS" ]]; then
+  [[ "$OPEN_SHELL" == false ]] || err "--headless and --shell exclude each other."
+  HEADLESS_ARGS=$(realpath "$HEADLESS_ARGS") || err "Args file not found."
+  [[ "$HEADLESS_ARGS" == "$PROJECT_DIR"/* ]] || err "The args file must lie inside $PROJECT_DIR."
+  _stamp=$(date +%Y%m%d-%H%M%S)
+  HEADLESS_LOG="${PROJECT_DIR}/.claude/run/headless-${_stamp}.log"
+  mkdir -p "$(dirname "$HEADLESS_LOG")"
+  info "Headless run, log: ${HEADLESS_LOG}"
+  exec >>"$HEADLESS_LOG" 2>&1 </dev/null
+  trap '_rc=$?; headless_notify "$_rc" "$HEADLESS_LOG"' EXIT
+  HEADLESS_CARGS="${HEADLESS_ARGS%.json}.container.json"
+  headless_rewrite_args "$HEADLESS_ARGS" "$HEADLESS_CARGS" "$PROJECT_DIR" \
+      "/workspaces/${PROJECT_NAME}" "$HOST_CLAUDE" \
+    || err "Cannot use the args file: $HEADLESS_ARGS"
+  headless_backup "$HEADLESS_ARGS" "$(broker_store_dir)/backups" "$_stamp" \
+    || err "Backup failed, nothing started."
+fi
+
 # ── 4. Start the container (no-op if already running) ────────────────────────
 
 # `up` reuses an existing container by default even after --rebuild, since
@@ -657,7 +753,11 @@ sync_claude_prefs
 # mitmproxy CA is generated before the agent's postStart tries to trust it.
 # Tear them down on exit so secrets only live in broker memory during a session.
 broker_up
-trap 'broker_teardown' EXIT
+if [[ -n "$HEADLESS_ARGS" ]]; then
+  trap '_rc=$?; broker_teardown; headless_notify "$_rc" "$HEADLESS_LOG"' EXIT
+else
+  trap 'broker_teardown' EXIT
+fi
 agent_net_up
 
 # devcontainer up goes silent for long stretches (docker layer pulls, npm
@@ -863,14 +963,24 @@ else
       2>/dev/null || true
   fi
 
-  info "Opening Claude Code session inside container..."
   # The wrapper sources and deletes the staged env file before claude starts, so
   # secrets then live only in the session's process environment. No /logout on
   # exit: the container holds its OWN persistent Claude login (a separate OAuth
   # grant in the shared store), so it survives across sessions and never touches
   # the host's grant. Use `cdev-logout` to revoke the container's login.
+  if [[ -n "$HEADLESS_ARGS" ]]; then
+    info "Starting the plan run inside the container..."
+    _rc=0
+    devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" \
+      --remote-env "CDEV_ORDER=$(headless_order "/workspaces/${PROJECT_NAME}${HEADLESS_CARGS#"$PROJECT_DIR"}")" \
+      "${BROKER_ENV_ARGS[@]}" "${CDEV_PORT_ARGS[@]}" \
+      -- bash -lc "$(session_cmd)" || _rc=$?
+    info "Plan run ended with exit code ${_rc}."
+    exit "$_rc"
+  fi
+  info "Opening Claude Code session inside container..."
   devcontainer exec --workspace-folder "$PROJECT_DIR" "${DC_OVERRIDE[@]}" \
     "${BROKER_ENV_ARGS[@]}" "${CDEV_PORT_ARGS[@]}" "${TERM_ARGS[@]}" \
-    -- bash -ic 'if [ -f /root/.cdev-env ]; then set -a; . /root/.cdev-env; set +a; rm -f /root/.cdev-env; fi; claude'
+    -- bash -ic "$(session_cmd)"
   info "Session closed. Container login preserved (host untouched)."
 fi

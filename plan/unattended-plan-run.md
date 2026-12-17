@@ -20,33 +20,38 @@ setup.sh (image settings, start-docker) and run.sh (settings merge) force `bypas
 
 Depends on: S-1
 
-- [ ] test.sh: the generated and the merged settings hold auto mode and no `bypassPermissions`
-- [ ] no doc names bypassPermissions as the container's mode
-- [ ] by hand in the container: a call that auto mode's check refuses (e.g. `rm -rf` of the workspace's `.git` in a throwaway repo) ends `claude -p` with text, not a hang
+- [x] test.sh: the generated and the merged settings hold auto mode and no `bypassPermissions`
+- [x] no doc names bypassPermissions as the container's mode
+Found: in auto mode, `claude -p "Run: rm -rf /workspaces/cdev-try/.git"` ran; everything in `.git` but the read-only `config` and `hooks/` was deleted, on the host too (shared tree). Auto mode allows a destructive call the prompt asks for outright, so a run in the container can destroy the repo's history: S-4 keeps a backup. A refusal by auto mode's own check stays unprovoked; auto mode never prompts, so none can hang.
+
+- [x] by hand, in a shell opened by the new `run.sh`: `/root/.claude/settings.json` holds `"disableBypassPermissionsMode": "disable"`, and the `init` event of `claude -p --permission-mode bypassPermissions --output-format stream-json --verbose "say hi"` shows a `permissionMode` other than `bypassPermissions`
 
 ### S-3 Mount the config repo and workflows read-only
 
-Skills and workflows are links into the config repo, so they dangle in the container today. setup.sh mounts the config repo read-only at its host path (from `CDEV_CONFIG_REPO`, by default the repo the `~/.claude/workflows` links point into) and adds `workflows` to `CLAUDE_METHOD_DIRS`, so skills, workflows and the mods of `CLAUDE_CODE_PLUGIN_DIRS` resolve unchanged.
+Skills and workflows are links into the config repo, so they dangle in the container without it. setup.sh mounts the config repos of `CDEV_CLAUDE_CONFIG_DIRS` (default `~/Projects/claude-config`) read-only at their host path and under `/root`, and `workflows` is one of `CLAUDE_METHOD_DIRS`, so skills, workflows and the mods of `CLAUDE_CODE_PLUGIN_DIRS` resolve unchanged.
 
 Depends on: none
 
-- [ ] test.sh: the generated devcontainer.json mounts the config repo read-only at its own path, and workflows/ read-only
-- [ ] without a config repo nothing extra is mounted
+- [x] test.sh: the generated devcontainer.json mounts the config repo read-only at its own path, and workflows/ read-only
+- [x] without a config repo nothing extra is mounted
 
 ### S-4 Headless plan run: `run.sh --headless <args-file>`
 
-Starts the container, rewrites the host paths of the args file to the container's (project dir to `/workspaces/<name>`, `~/.claude` to `/root/.claude`, scratch to a container folder), runs `claude -p` in auto mode with the order to start the `plan-run` workflow with those args, writes everything to `.claude/run/headless-<date>.log` in the project, ends with Claude's exit code, and sends `notify-send` at the end when the host has it.
+Runs without a prompt or a terminal, so the host's `/plan-run` can start it in the background after the go and write the report when it ends. On the host first: `git bundle create` of all refs into the host-only store (`~/.config/claude-devcontainer/<project>/backups/<date>.bundle`, the path printed), since the agent can delete `.git` objects. Then starts the container, rewrites the host paths of the args file to the container's (project dir to `/workspaces/<name>`, `~/.claude` to `/root/.claude`, scratch to a container folder), runs `claude -p` in auto mode with the order to start the `plan-run` workflow with those args and to end only when it has ended, writes everything to `.claude/run/headless-<date>.log` in the project, ends with Claude's exit code, and sends `notify-send` at the end when the host has it.
 
 Depends on: S-1, S-2, S-3
 
-- [ ] test.sh: the path rewrite of a sample args file, and the command run.sh builds
-- [ ] without notify-send the run ends the same
+- [x] test.sh: the path rewrite of a sample args file, and the command run.sh builds
+- [x] test.sh: the bundle is written before the container starts, and a failed bundle stops the run
+- [x] without notify-send the run ends the same
+- [ ] by hand: `claude -p` ends after the workflow's result, not when the workflow has only started
 
 ### S-5 Try it on a real plan
 
-From the preflight on the host to the commits and the log, on keymap-editor (claude-config's S-7).
+From the preflight on the host to the commits, the log and the report, on Actiware's `actiware-cms`: its `dev verify` brings up its Laravel and React stack in the container's inner Docker.
 
 Kind: human
 Depends on: S-4
 
 - [ ] a headless run builds at least one batch and the log shows its end
+- [ ] `dev verify` runs in the container; the first stack start's duration is noted here, for the verify minutes

@@ -889,6 +889,71 @@ check "sync warns when the primary store is lost" grep -q 'WARN:' <<<"$SYNC_OUT"
 check "sync preserves the backup when the primary is lost" grep -qx 'STRIPE_SECRET_KEY=sk_test_CHANGED' "$BBACK/secrets.env"
 unset CDEV_BROKER_BACKUP_DIR
 
+# ── run.sh --headless ────────────────────────────────────────────────────────
+section "run.sh --headless"
+
+HFNS="$TMP/headlessfns.sh"
+{
+  echo 'info(){ :; }'
+  awk '/^# ── Headless run helpers/,/^# ── Broker helpers/' run.sh | sed '/^# ── Broker helpers/d'
+} > "$HFNS"
+
+HP="$TMP/hproj"; mkdir -p "$HP/app" "$HP-other"
+for _r in "$HP" "$HP/app"; do
+  git -C "$_r" init -q && git -C "$_r" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+done
+cat > "$TMP/args.json" <<JSON
+{"repo":"$HP/app","planRoot":"$HP","scratch":"/tmp/s/run1","briefs":"/home/u/.claude/skills/b.md",
+ "verify":{"command":"cd $HP/app && ./test.sh","knownFailures":["$HP-other/x"]},"batches":[{"steps":[{"plan":"p.md"}]}]}
+JSON
+check "args rewrite runs" bash -c 'source "$1"; headless_rewrite_args "$2" "$3" "$4" /workspaces/hproj /home/u/.claude' \
+  _ "$HFNS" "$TMP/args.json" "$TMP/cargs.json" "$HP"
+check "args rewrite swaps project, ~/.claude and scratch paths, and only whole ones" node -e '
+  const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")), hp = process.argv[2];
+  const ok = a.repo === "/workspaces/hproj/app" && a.planRoot === "/workspaces/hproj"
+    && a.scratch === "/tmp/plan-run-scratch" && a.briefs === "/root/.claude/skills/b.md"
+    && a.verify.command === "cd /workspaces/hproj/app && ./test.sh"
+    && a.verify.knownFailures[0] === hp + "-other/x" && a.batches[0].steps[0].plan === "p.md";
+  process.exit(ok ? 0 : 1)' "$TMP/cargs.json" "$HP"
+node -e 'const fs=require("fs"),a=JSON.parse(fs.readFileSync(process.argv[1]));a.repo=process.argv[2];
+  fs.writeFileSync(process.argv[3],JSON.stringify(a))' "$TMP/args.json" "$HP-other" "$TMP/args-out.json"
+checkf "args rewrite refuses a repo outside the project" bash -c \
+  'source "$1"; headless_rewrite_args "$2" "$3" "$4" /workspaces/hproj /home/u/.claude' \
+  _ "$HFNS" "$TMP/args-out.json" "$TMP/cargs2.json" "$HP"
+printf '{bad' > "$TMP/args-bad.json"
+checkf "args rewrite refuses a file that is no JSON" bash -c \
+  'source "$1"; headless_rewrite_args "$2" "$3" "$4" /workspaces/hproj /home/u/.claude' \
+  _ "$HFNS" "$TMP/args-bad.json" "$TMP/cargs3.json" "$HP"
+
+check "backup bundles repo and planRoot" bash -c 'source "$1"; headless_backup "$2" "$3" 20261217-1' \
+  _ "$HFNS" "$TMP/args.json" "$TMP/backups"
+check "backup: the code repo's bundle verifies" git -C "$HP/app" bundle verify "$TMP/backups/20261217-1-app.bundle"
+check "backup: the plan repo's bundle exists" test -s "$TMP/backups/20261217-1-hproj.bundle"
+mkdir -p "$TMP/nogit-proj"
+node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({repo: process.argv[2], planRoot: process.argv[2]}))' \
+  "$TMP/args-nogit.json" "$TMP/nogit-proj"
+checkf "backup fails for a folder that is no git repo" bash -c 'source "$1"; headless_backup "$2" "$3" x' \
+  _ "$HFNS" "$TMP/args-nogit.json" "$TMP/backups"
+check "backup runs before the container starts" node -e '
+  const t = require("fs").readFileSync("run.sh", "utf8");
+  const b = t.indexOf("\n  headless_backup "), u = t.indexOf("devcontainer up --workspace-folder");
+  process.exit(b > 0 && b < u ? 0 : 1)'
+check "a failed backup stops the run" grep -q '|| err "Backup failed, nothing started."' run.sh
+
+check "headless session runs the order in print mode with streamed JSON" bash -c \
+  'source "$1"; HEADLESS_ARGS=x; [[ "$(session_cmd)" == *'"'"'; claude -p --output-format stream-json --verbose "$CDEV_ORDER"'"'"' ]]' _ "$HFNS"
+check "interactive session still runs plain claude" bash -c \
+  'source "$1"; HEADLESS_ARGS=; [[ "$(session_cmd)" == *"; claude" ]]' _ "$HFNS"
+check "the order names the workflow and the container args file" bash -c \
+  'source "$1"; o=$(headless_order /workspaces/p/a.container.json); [[ "$o" == *'"'"'"plan-run"'"'"'* && "$o" == */workspaces/p/a.container.json* ]]' _ "$HFNS"
+
+NOTIFYBIN="$TMP/notify-bin"; mkdir -p "$NOTIFYBIN"
+printf '#!/bin/sh\necho "$*" > "%s/notified"\n' "$TMP" > "$NOTIFYBIN/notify-send"; chmod +x "$NOTIFYBIN/notify-send"
+check "notify-send gets the exit code" bash -c \
+  'source "$1"; PATH="$2:$PATH"; headless_notify 3 /x.log && grep -q "exit 3" "$3/notified"' _ "$HFNS" "$NOTIFYBIN" "$TMP"
+check "without notify-send the run ends the same" bash -c \
+  'source "$1"; PATH=/nonexistent; headless_notify 3 /x.log' _ "$HFNS"
+
 # ── Summary ───────────────────────────────────────────────────────────────────
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

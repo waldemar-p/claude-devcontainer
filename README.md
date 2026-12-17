@@ -179,6 +179,7 @@ All commands accept the flags of the underlying scripts.
 | `--regen-config` | Rewrite the container definition (`setup.sh --force --files-only`) before starting/rebuilding |
 | `--force` | Skip confirmation prompts (e.g. `--broker-restore`) |
 | `--no-broker-prompt` | Don't auto-launch the secret wizard for unhandled `.env` vars |
+| `--headless FILE` | Run the `plan-run` workflow unattended with the args in `FILE` (a JSON file inside the project, as `/plan-run` writes it): see [Unattended plan runs](#unattended-plan-runs) |
 | `--help` | Show usage |
 
 ### install.sh flags
@@ -202,6 +203,15 @@ All commands accept the flags of the underlying scripts.
 | `--force` | Overwrite an existing container definition without prompting |
 | `--files-only` | Only write the container definition; skip Sysbox install and Docker checks (used by `test.sh`) |
 | `--help` | Show usage |
+
+## Unattended plan runs
+
+`run.sh --headless <args-file>` runs the `plan-run` workflow in the container without a prompt or a terminal, in auto mode. The args file is the workflow's input as `/plan-run` agrees it on the host; it must lie inside the project, and its `repo` and `planRoot` too, since only the project is mounted.
+
+1. Before the container starts, every repo the args name (`repo`, `planRoot`) is bundled with all its refs into `~/.config/claude-devcontainer/<project>-<hash>/backups/<date>-<repo>.bundle`: the agent can delete `.git` objects in the shared working tree. A failed backup starts nothing. Restore with `git clone <bundle>` or `git fetch <bundle> 'refs/*:refs/*'`.
+2. The args are copied to `<args>.container.json` with the host paths swapped for the container's: the project folder for `/workspaces/<name>`, `~/.claude` for `/root/.claude`, the scratch folder for `/tmp/plan-run-scratch`.
+3. `claude -p` starts the workflow and ends with its result. Everything goes to `.claude/run/headless-<date>.log` in the project.
+4. `run.sh` ends with Claude's exit code and, when the host has `notify-send`, shows a notification, also after an early failure.
 
 ## What setup.sh changes in your project
 
@@ -355,6 +365,7 @@ Runs entirely on the host and needs only bash, git and node (shellcheck is used 
 - git-guard: `push` blocked in every form, including `git push --no-verify`, while `commit -m push`, `stash push`, `log --grep push` etc. pass through
 - `.env` parser round-trip (spaces, quotes, `$`, backslashes, empty values, malformed lines)
 - `run.sh` preferences sync (allowlist copied to the host-only store; settings merge strips `sandbox` and claude-sync, forces auto mode, disables bypass mode, keeps host prefs) and container start (auto-mode `settings.json` guaranteed; container's own login and memory dirs preserved)
+- `run.sh --headless`: the args path rewrite (whole paths only; repo or planRoot outside the project refused), the backup bundles and their order before the container starts, the session command and order, and the notification with and without `notify-send`
 - host method dirs (`commands`/`agents`/`skills`/`rules`/`workflows`/`output-styles`) and config repos (`CDEV_CLAUDE_CONFIG_DIRS`) mounted read-only only when present; `hooks/` and auth/session paths (`.claude.json`, `.credentials.json`, `projects/`) never mounted this way
 - git hardening: masks `.git/hooks` and `.git/config` read-only, including a linked worktree's common dir and submodule gitdirs; idempotent on restart; `core.hooksPath` disabled in the image
 - broker import: secret classification + recipe matching, manifest generation, host-only `0600` store, in-place `.env` rewrite (placeholders + relay host, real values gone from the tree), unrouted-secret reporting
