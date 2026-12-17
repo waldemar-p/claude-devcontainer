@@ -421,7 +421,7 @@ check_updates() {
 # /root/.claude). The host's ~/.claude is never mounted into the container, so
 # host credentials and past-session transcripts can't be read or exfiltrated.
 # Instead we copy ONLY an allowlist of non-auth preference files into the store:
-#   - settings.json (sandbox and claude-sync plugins stripped, bypassPermissions forced), and
+#   - settings.json (sandbox and claude-sync plugins stripped, auto mode forced, bypass mode disabled), and
 #   - CLAUDE.md.
 # Never .credentials.json, .claude.json, projects/, history, todos/, etc.
 HOST_CLAUDE="${HOME}/.claude"
@@ -432,7 +432,7 @@ sync_claude_prefs() {
   # The container rewrites these as (mapped) root, so they return host-root-owned
   # and unwritable in place. Write a temp then rename over the target: rename
   # needs write on the dir (we own it), not on the root-owned file it replaces.
-  # No host settings, no node, or malformed JSON (node throws): write a bypass-only file.
+  # No host settings, no node, or malformed JSON (node throws): write an auto-mode-only file.
   if ! { [[ -f "${HOST_CLAUDE}/settings.json" ]] && command -v node >/dev/null 2>&1 \
          && node -e '
       const fs = require("fs");
@@ -444,11 +444,12 @@ sync_claude_prefs() {
         if (k.endsWith("@claude-sync")) delete m.enabledPlugins[k];
       if (m.extraKnownMarketplaces) delete m.extraKnownMarketplaces["claude-sync"];
       m.permissions = m.permissions || {};
-      m.permissions.defaultMode = "bypassPermissions";
+      m.permissions.defaultMode = "auto";
+      m.permissions.disableBypassPermissionsMode = "disable";
       fs.writeFileSync(dst + ".tmp", JSON.stringify(m, null, 2) + "\n");
       fs.renameSync(dst + ".tmp", dst);
     ' "${HOST_CLAUDE}/settings.json" "$settings" 2>/dev/null; }; then
-    printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' > "${settings}.tmp" \
+    printf '{"permissions":{"defaultMode":"auto","disableBypassPermissionsMode":"disable"}}\n' > "${settings}.tmp" \
       && mv -f "${settings}.tmp" "$settings"
   fi
   if [[ -f "${HOST_CLAUDE}/CLAUDE.md" ]]; then

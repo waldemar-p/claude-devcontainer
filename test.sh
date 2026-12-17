@@ -431,6 +431,14 @@ run_sync() {  # run_sync <host-claude-dir> <store-dir>
     bash -c "set -euo pipefail; $SYNC"$'\n'"sync_claude_prefs"
 }
 
+# auto mode set, bypass mode disabled, and bypassPermissions nowhere in the file
+is_auto() {
+  node -e '
+    const t = require("fs").readFileSync(process.argv[1], "utf8"), p = JSON.parse(t).permissions;
+    process.exit(p.defaultMode === "auto" && p.disableBypassPermissionsMode === "disable"
+      && !t.includes("bypassPermissions") ? 0 : 1)' "$1"
+}
+
 HOSTC="$TMP/host-claude"; STORE="$TMP/claude-store"
 mkdir -p "$HOSTC" "$STORE"
 echo '{"token":"HOST"}'     > "$HOSTC/.credentials.json"
@@ -448,11 +456,11 @@ check  "container's own login preserved" grep -q CONTAINER "$STORE/.credentials.
 checkf "host credentials are not copied into the store" grep -q HOST "$STORE/.credentials.json"
 checkf "host .claude.json is not copied into the store"  test -f "$STORE/.claude.json"
 
-check "settings merged: sandbox stripped, bypass forced, prefs kept" node -e '
+check "settings merged: auto mode forced, bypass disabled" is_auto "$STORE/settings.json"
+check "settings merged: sandbox stripped, prefs kept" node -e '
   const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   const assert = (cond, msg) => { if (!cond) { console.error(msg); process.exit(1); } };
   assert(s.sandbox === undefined, "sandbox not stripped");
-  assert(s.permissions.defaultMode === "bypassPermissions", "bypassPermissions not forced");
   assert(s.model === "opus", "host pref lost");
   assert(Array.isArray(s.permissions.allow) && s.permissions.allow[0] === "Bash(ls:*)",
     "permission allowlist lost");
@@ -462,22 +470,16 @@ check "settings merged: sandbox stripped, bypass forced, prefs kept" node -e '
   assert("wallek" in s.extraKnownMarketplaces, "other marketplace lost");
 ' "$STORE/settings.json"
 
-# No host settings.json: minimal bypass settings are written
+# No host settings.json: minimal auto-mode settings are written
 rm "$HOSTC/settings.json" "$STORE/settings.json"
 run_sync "$HOSTC" "$STORE" >/dev/null 2>&1
-check "fallback settings written without host settings.json" node -e '
-  const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-  if (s.permissions.defaultMode !== "bypassPermissions") process.exit(1);
-' "$STORE/settings.json"
+check "fallback settings written without host settings.json" is_auto "$STORE/settings.json"
 
-# Malformed host settings.json: sync still succeeds, falls back to bypass settings
+# Malformed host settings.json: sync still succeeds, falls back to auto-mode settings
 printf '{"model":"opus", invalid json,,}' > "$HOSTC/settings.json"
 rm -f "$STORE/settings.json"
 check "sync survives a malformed host settings.json" run_sync "$HOSTC" "$STORE"
-check "fallback settings written when host settings.json is invalid" node -e '
-  const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-  if (s.permissions.defaultMode !== "bypassPermissions") process.exit(1);
-' "$STORE/settings.json"
+check "fallback settings written when host settings.json is invalid" is_auto "$STORE/settings.json"
 
 # Regression: the container writes into the store as (mapped) root, leaving these
 # prefs files owned by root / unwritable in place. sync must still replace them by
@@ -493,13 +495,13 @@ JSON
   check "sync replaces read-only store files (rename, not in-place write)" \
     run_sync "$HOSTC" "$STORE"
   check "read-only settings.json was refreshed" \
-    grep -q bypassPermissions "$STORE/settings.json"
+    is_auto "$STORE/settings.json"
   check "read-only CLAUDE.md was refreshed" \
     grep -q 'fresh memo' "$STORE/CLAUDE.md"
 fi
 
-# ── 7a. start-docker.sh Claude config (only guarantees a bypass settings.json) ─
-# On start the script ensures a bypass settings.json exists when none does, and
+# ── 7a. start-docker.sh Claude config (only guarantees an auto-mode settings.json)
+# On start the script ensures an auto-mode settings.json exists when none does, and
 # never clobbers the container's own store files.
 section "start-docker.sh claude config"
 
@@ -514,10 +516,8 @@ sed -e "s|/root/.claude|$INNER|g" \
     "$DC/start-docker.sh" > "$SD"
 
 check "start script runs" bash "$SD"
-check "bypass settings.json written when none exists" node -e '
-  const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-  if (s.permissions.defaultMode !== "bypassPermissions") process.exit(1);
-' "$INNER/settings.json"
+check "auto-mode settings.json written when none exists" is_auto "$INNER/settings.json"
+checkf "the image never names bypassPermissions" grep -q bypassPermissions "$DC/Dockerfile" "$DC/start-docker.sh"
 check  "container's own login preserved" grep -q CONTAINER "$INNER/.credentials.json"
 check  "subdirectories (memory/history) survive" test -f "$INNER/projects/keep/file"
 

@@ -161,8 +161,8 @@ image-build phase when no container exists yet.
 
 ## Security invariants: do not weaken these
 
-- **Sysbox is the boundary, not Claude's prompts.** The agent runs as container root with all
-  permissions bypassed; container root maps to an unprivileged host user. Host safety comes
+- **Sysbox is the boundary, not Claude's prompts.** The agent runs as container root in auto
+  mode, with bypass mode disabled; container root maps to an unprivileged host user. Host safety comes
   from Sysbox, launching the container from a host-only definition (`--override-config`, so an
   in-workspace `.devcontainer/` is ignored), a runtime check that the container actually runs
   under `sysbox-runc`, the host `~/.claude` **root** staying on the host (only a non-auth

@@ -756,9 +756,8 @@ FROM ubuntu:24.04
 ARG NODE_VERSION
 ARG CLAUDE_CODE_VERSION
 ENV DEBIAN_FRONTEND=noninteractive
-# Tell Claude Code this is an isolated sandbox environment, allowing
-# bypassPermissions mode to work even though the container runs as root.
-# Sysbox provides the actual security boundary, not Claude's permission prompts.
+# Tell Claude Code this is an isolated sandbox environment, since it runs as
+# root here. Sysbox provides the security boundary.
 ENV IS_SANDBOX=1
 # Relocate .claude.json (the OAuth session) from $HOME into the already-shared
 # /root/.claude bind mount, so logging in once in any container makes every
@@ -884,7 +883,7 @@ cat > "${CONTAINER_DIR}/start-docker.sh" <<'EOF'
 #!/usr/bin/env bash
 # Runs on every container start (postStartCommand), baked into the image at
 # /usr/local/bin/cdev-start from a host-owned build context.
-# 1. Ensures a bypass Claude settings.json exists (host ~/.claude is NOT mounted).
+# 1. Ensures an auto-mode Claude settings.json exists (host ~/.claude is NOT mounted).
 # 2. Trusts the broker's mitmproxy CA (when the broker is configured).
 # 3. Hardens .git: re-mounts hooks/config (and submodule gitdirs) read-only.
 # 4. Starts the inner Docker daemon (Sysbox makes this safe; no --privileged).
@@ -900,12 +899,12 @@ set -euo pipefail
 # .claude.json) and past-session transcripts (projects/, history, todos/) never
 # enter the container, so a rogue agent cannot read or exfiltrate them and there
 # is no in-container mask for it to lift. run.sh copies an allowlist of non-auth
-# host PREFERENCES (settings.json with sandbox stripped + bypass forced, CLAUDE.md)
-# into the store before the session starts; here we only guarantee that a bypass
-# settings.json exists so the agent runs without permission prompts (Sysbox, not
-# the prompts, is the boundary).
+# host PREFERENCES (settings.json with sandbox stripped + auto mode forced, CLAUDE.md)
+# into the store before the session starts; here we only guarantee that an
+# auto-mode settings.json exists so the agent runs without permission prompts
+# (Sysbox, not the prompts, is the boundary).
 if [[ ! -f /root/.claude/settings.json ]]; then
-  printf '{"permissions":{"defaultMode":"bypassPermissions"}}\n' > /root/.claude/settings.json
+  printf '{"permissions":{"defaultMode":"auto","disableBypassPermissionsMode":"disable"}}\n' > /root/.claude/settings.json
 fi
 
 if [[ -f /root/.claude/.credentials.json ]]; then
