@@ -687,7 +687,7 @@ purge_items() {  # <project>-<hash> <project dir> <volume sizes>
   done
   name="${key}-docker-data"
   if docker volume inspect "$name" >/dev/null 2>&1; then
-    size=$(awk -v name="$name" '$1 == name { print $2 }' <<<"$3")
+    size=$(awk -v name="$name" '$1 == name { print $3 }' <<<"$3")
     echo "volume $name ${size:-?} $name"
   fi
   while read -r id; do
@@ -727,10 +727,12 @@ if [[ "$PURGE" == true ]]; then
       if [[ -v _dirs["$_key"] ]]; then _dirs["$_key"]=$_dir; fi
     done < <(docker ps -a --filter label=devcontainer.local_folder --format '{{.Label "devcontainer.local_folder"}}')
   else
+    [[ -f "$(container_cfg)" ]] || err "No container definition for $PROJECT_DIR, so its containers are not from here. Nothing deleted."
     _dirs["$(basename "$(broker_store_dir)")"]=$PROJECT_DIR
   fi
 
-  _volume_sizes=$(docker system df -v --format '{{range .Volumes}}{{.Name}} {{.Size}}{{"\n"}}{{end}}' 2>/dev/null || true)
+  # The plain table, whose volume rows are "<name> <links> <size>"; with --format Docker 29 gave no sizes.
+  _volume_sizes=$(docker system df -v 2>/dev/null || true)
   _items=""
   for _key in "${!_dirs[@]}"; do
     _dir=${_dirs["$_key"]}

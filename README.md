@@ -194,7 +194,7 @@ All commands accept the flags of the underlying scripts.
 - **Deleted**: the container, also a stopped one, the broker's sidecars, the project's networks, the image, and the inner Docker volume with the images, containers and **databases** in it.
 - **Kept**: the project folder, the container definition, the secrets, the Claude login, and the npm and Playwright caches all projects share. The git bundles of unattended plan runs go only with `--backups`.
 
-The next `cdev` works without a new setup, but builds the image again. A project with an open Claude session is skipped; end the session or run `cdev-stop` first.
+A project without a container definition is refused, since other tools such as VS Code label their devcontainers the same way. The next `cdev` works without a new setup, but builds the image again. A project with an open Claude session is skipped; end the session or run `cdev-stop` first.
 
 ### install.sh flags
 

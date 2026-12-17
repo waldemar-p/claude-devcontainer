@@ -989,7 +989,7 @@ case "$*" in
   "image inspect"*) echo vsc-hproj:latest ;;
   "volume inspect"*) ;;
   *" inspect "*) exit 1 ;;
-  "system df"*) echo "$(cat "$FD/key")-docker-data 5GB" ;;
+  "system df -v") printf 'Local Volumes space usage:\n\nVOLUME NAME   LINKS     SIZE\n%s-docker-data   0         5GB\n' "$(cat "$FD/key")" ;;
   stop*) rm "$FD/running" ;;
 esac
 SH
@@ -1066,6 +1066,10 @@ check "--backups deletes the bundles and keeps the definition" test ! -e "$HPSTO
 checkf "purge refuses a mix with --headless" purge --force --project-dir "$HP" --headless "$HP/args.json"
 checkf "the refused mix calls no docker" test -s "$FD/calls"
 checkf "--all needs --purge" ./run.sh --all
+echo "$HP-other" > "$FD/dir"
+checkf "purge refuses a project without a container definition" purge --project-dir "$HP-other" --force
+checkf "the refused project keeps its container" deleted
+check "the refusal names the missing definition" grep -q 'No container definition for' "$FD/out"
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
